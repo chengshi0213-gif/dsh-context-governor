@@ -1,0 +1,39 @@
+{
+  "name": "dsh-context-governor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Context governance plugin for DeepSeek Harness: observation masking, watermark/task-boundary governance with a five-block brief, supersede detection, local cold archive recall, subagent receipt folding and hot-reloadable state files.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "context-management",
+    "llm",
+    "cli"
+  ],
+  "exports": {
+    ".": "./index.mjs",
+    "./policy": "./policy.mjs",
+    "./masking": "./masking.mjs",
+    "./governor": "./governor.mjs",
+    "./recall": "./recall.mjs",
+    "./subagent-bridge": "./subagent-bridge.mjs",
+    "./state": "./state.mjs",
+    "./insight-bridge": "./insight-bridge.mjs",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

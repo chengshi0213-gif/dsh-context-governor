@@ -1,0 +1,3 @@
+- insert:
+    - id: context-governor
+      name: dsh-context-governor

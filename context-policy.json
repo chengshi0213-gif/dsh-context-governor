@@ -1,0 +1,71 @@
+{
+  "version": "1.0",
+  "enabled": true,
+  "fail_open": true,
+  "observation_masking": {
+    "enabled": true,
+    "keep_recent_rounds": 3,
+    "min_bytes": 1200,
+    "max_single_tool_bytes": 131072,
+    "summary_excerpt_chars": 140,
+    "foldable_tools": [
+      "read",
+      "read_file",
+      "grep",
+      "glob",
+      "list_files",
+      "list_directory",
+      "search_files",
+      "honest_search",
+      "web_search",
+      "search_web",
+      "read_url",
+      "fetch_url",
+      "browser_page",
+      "canvas_read_state",
+      "retrieve_spill",
+      "context_recall",
+      "pwsh",
+      "bash",
+      "terminal",
+      "exec_command"
+    ],
+    "shell_log_tools": [
+      "pwsh",
+      "bash",
+      "terminal",
+      "exec_command"
+    ],
+    "preserve_error_outputs": true
+  },
+  "governance": {
+    "trigger_ratio_min": 0.65,
+    "trigger_ratio_max": 0.70,
+    "default_context_window": 128000,
+    "trigger_on_task_boundary": true,
+    "trigger_on_topic_shift": true,
+    "active_items_soft_min": 5,
+    "active_items_soft_max": 8,
+    "compact_bypass_models": [],
+    "allow_fallback_to_native_codex": false,
+    "compact_timeout_ms": 35000
+  },
+  "cold_archive": {
+    "enabled": true,
+    "max_recall_chars": 4000,
+    "max_recall_hits": 8
+  },
+  "subagent_bridge": {
+    "enabled": true,
+    "inject_agents_md": true,
+    "agents_md_max_chars": 4000,
+    "strip_parent_history": true,
+    "receipt_max_chars": 400
+  },
+  "state_exposure": {
+    "state_dir_name": ".dsh-context",
+    "active_brief_file": "active-brief.md",
+    "state_file": "state.json",
+    "hot_reload_each_turn": true
+  }
+}

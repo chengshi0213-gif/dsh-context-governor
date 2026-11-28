@@ -39,7 +39,7 @@ npm test
 
 测试套件包含 10 个用例、110 处断言调用。测试在临时目录中自建 fixture，可在未安装 DSH 的环境中运行。CI 覆盖 Linux 上的 Node.js 20、22、24，以及 Windows 上的 Node.js 22。[.github/workflows/test.yml](.github/workflows/test.yml)
 
-## 终端录屏
+## 运行示例
 
 一次简短会话，展示治理触发、简报更新和查回已废止的决策：
 

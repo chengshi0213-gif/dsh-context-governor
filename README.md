@@ -39,7 +39,7 @@ npm test
 
 The suite has 10 test cases and 110 assertion call sites. It uses temporary fixtures and can run without a DSH installation. CI covers Linux with Node.js 20, 22, and 24, and Windows with Node.js 22. [.github/workflows/test.yml](.github/workflows/test.yml)
 
-## Terminal demo
+## Session Example
 
 A short session, with the governor handling pressure, the brief, and a recall:
 

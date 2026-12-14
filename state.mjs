@@ -173,20 +173,27 @@ function removeValue(arr, id) {
   if (idx >= 0) arr.splice(idx, 1);
 }
 
+function reopen(item, revision) {
+  item.status = 'active';
+  item.validFrom = revision;
+  item.validUntil = null;
+  item.updatedAt = Date.now();
+  delete item.supersededBy;
+  if (item.meta?.negativeExperience) item.meta.resolved = false;
+}
+
 /**
  * Pin an item so automatic pruning/compaction will never remove it.
  * If the item is currently in `foldedOrSuperseded`, restores it to active first.
  */
-export function pinItem(state, itemId) {
+export function pinItem(state, itemId, { revision = (state.revision ?? 0) + 1 } = {}) {
   const found = findItemInState(state, itemId);
   if (!found) return { ok: false, reason: 'not-found' };
   if (found.location === 'folded') {
     const [restored] = state.foldedOrSuperseded.splice(found.index, 1);
     const targetBlock = BLOCK_KEYS.includes(restored.block) ? restored.block : 'decisions_pitfalls';
-    restored.status = 'active';
+    reopen(restored, revision);
     restored.pinned = true;
-    restored.updatedAt = Date.now();
-    delete restored.supersededBy;
     state.blocks[targetBlock].push(restored);
   } else {
     found.item.pinned = true;
@@ -196,23 +203,14 @@ export function pinItem(state, itemId) {
   state.manualOverrides ??= { pinnedIds: [], droppedIds: [], restoredIds: [] };
   addUnique(state.manualOverrides.pinnedIds, itemId);
   removeValue(state.manualOverrides.droppedIds, itemId);
-  state.revision = (state.revision ?? 0) + 1;
+  state.revision = revision;
   state.updatedAt = Date.now();
   return { ok: true, action: 'pin', itemId };
 }
 
-/**
- * Drop/supersede an item out of the active brief and settle it into cold archive.
- */
-export function dropItem(state, itemId, { archive, sessionId, reason = 'dropped', supersededBy } = {}) {
-  const found = findItemInState(state, itemId);
-  if (!found) return { ok: false, reason: 'not-found' };
-  let target;
-  if (found.location === 'active') {
-    [target] = state.blocks[found.block].splice(found.index, 1);
-  } else {
-    target = found.item;
-  }
+function closeVersion(target, { archive, sessionId, revision, reason, supersededBy }) {
+  target.validFrom ??= 0;
+  target.validUntil = revision;
   target.status = reason === 'superseded' ? 'superseded' : reason === 'folded' ? 'folded' : 'dropped';
   target.pinned = false;
   target.updatedAt = Date.now();
@@ -224,30 +222,57 @@ export function dropItem(state, itemId, { archive, sessionId, reason = 'dropped'
       title: `${BLOCK_TITLES[target.block] ?? target.block}: ${target.text.slice(0, 80)}`,
       target: target.topicKey || target.id,
       itemId: target.id,
+      validFrom: target.validFrom,
+      validUntil: target.validUntil,
       supersededBy,
       tags: [target.block, target.status, ...(target.topicKey ? [target.topicKey] : [])],
       content: target.meta?.sourceLine ?? target.text,
     });
     if (archived?.id) target.archiveId = archived.id;
   }
+}
 
+/**
+ * Drop/supersede an item out of the active brief and settle it into cold archive.
+ */
+export function dropItem(state, itemId, {
+  archive, sessionId = state.sessionId, reason = 'dropped', supersededBy, replacement,
+  revision = (state.revision ?? 0) + 1,
+} = {}) {
+  const found = findItemInState(state, itemId);
+  if (!found) return { ok: false, reason: 'not-found' };
+  const target = found.item;
+  if (found.location === 'folded' && target.validUntil != null) {
+    return { ok: true, action: 'drop', itemId, archiveId: target.archiveId };
+  }
+  closeVersion(target, { archive, sessionId, revision, reason, supersededBy });
+  state.revision = revision;
+  state.updatedAt = target.updatedAt;
+
+  // An in-place replacement keeps its slot, identity and manual overrides.
+  // Only its closed version lives in the archive.
+  if (replacement && found.location === 'active') {
+    state.blocks[found.block][found.index] = replacement;
+    return { ok: true, action: 'supersede', itemId, archiveId: target.archiveId };
+  }
   if (found.location === 'active') {
+    state.blocks[found.block].splice(found.index, 1);
     state.foldedOrSuperseded.push(target);
   }
   state.manualOverrides ??= { pinnedIds: [], droppedIds: [], restoredIds: [] };
   removeValue(state.manualOverrides.pinnedIds, itemId);
-  if (reason !== 'folded') removeValue(state.manualOverrides.restoredIds, itemId);
+  if (reason !== 'folded' || target.meta?.negativeExperience) removeValue(state.manualOverrides.restoredIds, itemId);
   if (reason === 'dropped') addUnique(state.manualOverrides.droppedIds, itemId);
   if (reason === 'superseded') state.stats.supersededCount = (state.stats.supersededCount ?? 0) + 1;
-  state.revision = (state.revision ?? 0) + 1;
-  state.updatedAt = Date.now();
   return { ok: true, action: reason === 'superseded' ? 'supersede' : 'drop', itemId, archiveId: target.archiveId };
 }
 
 /**
  * Restore a folded/dropped/superseded item back into its active block.
  */
-export function restoreItem(state, itemId, { archive, sessionId } = {}) {
+export function restoreItem(state, itemId, {
+  archive, sessionId = state.sessionId, revision = (state.revision ?? 0) + 1,
+} = {}) {
   const found = findItemInState(state, itemId);
   if (found?.location === 'active') {
     found.item.status = 'active';
@@ -256,20 +281,21 @@ export function restoreItem(state, itemId, { archive, sessionId } = {}) {
   if (found?.location === 'folded') {
     const [item] = state.foldedOrSuperseded.splice(found.index, 1);
     const block = BLOCK_KEYS.includes(item.block) ? item.block : 'decisions_pitfalls';
-    item.status = 'active';
-    item.updatedAt = Date.now();
-    delete item.supersededBy;
+    reopen(item, revision);
     state.blocks[block].push(item);
     state.manualOverrides ??= { pinnedIds: [], droppedIds: [], restoredIds: [] };
     removeValue(state.manualOverrides.droppedIds, itemId);
     addUnique(state.manualOverrides.restoredIds, itemId);
-    state.revision = (state.revision ?? 0) + 1;
+    state.revision = revision;
     state.updatedAt = Date.now();
     return { ok: true, action: 'restore', itemId };
   }
   if (archive && sessionId) {
     const archived = archive.getEntry(sessionId, itemId);
     if (archived) {
+      if (archived.itemId && findItemInState(state, archived.itemId)) {
+        return restoreItem(state, archived.itemId, { revision });
+      }
       const blockTag = archived.tags?.find(tag => BLOCK_KEYS.includes(tag)) ?? 'decisions_pitfalls';
       const restored = {
         id: archived.itemId || archived.id,
@@ -277,14 +303,17 @@ export function restoreItem(state, itemId, { archive, sessionId } = {}) {
         text: archived.content,
         topicKey: archived.target || undefined,
         status: 'active',
+        validFrom: revision,
+        validUntil: null,
         pinned: false,
         archiveId: archived.id,
         updatedAt: Date.now(),
       };
       state.blocks[blockTag].push(restored);
       state.manualOverrides ??= { pinnedIds: [], droppedIds: [], restoredIds: [] };
+      removeValue(state.manualOverrides.droppedIds, restored.id);
       addUnique(state.manualOverrides.restoredIds, restored.id);
-      state.revision = (state.revision ?? 0) + 1;
+      state.revision = revision;
       state.updatedAt = Date.now();
       return { ok: true, action: 'restore', itemId: restored.id };
     }
@@ -296,7 +325,9 @@ export function restoreItem(state, itemId, { archive, sessionId } = {}) {
  * Enforce the soft active-item ceiling (`active_items_soft_max`, default 8).
  * Pinned items are never evicted automatically.
  */
-export function enforceActiveSoftCap(state, { softMax = 8, archive, sessionId } = {}) {
+export function enforceActiveSoftCap(state, {
+  softMax = 8, archive, sessionId, revision = (state.revision ?? 0) + 1,
+} = {}) {
   const evicted = [];
   while (listActiveItems(state).length > softMax) {
     let candidate = null;
@@ -306,11 +337,16 @@ export function enforceActiveSoftCap(state, { softMax = 8, archive, sessionId } 
       if (unpinned.length > 0) {
         // Prefer evicting completed steps first, otherwise oldest unpinned item.
         candidate = unpinned.find(item => item.meta?.done === true) ?? unpinned[0];
+        // A failed test also produces a command row. Keep the bounded diagnostic
+        // in preference to an older command when both compete for the last slot.
+        if (candidate.meta?.negativeExperience) {
+          candidate = state.blocks.verification_commands.find(item => item.status === 'active' && !item.pinned) ?? candidate;
+        }
         break;
       }
     }
     if (!candidate) break; // All remaining active items are pinned.
-    const res = dropItem(state, candidate.id, { archive, sessionId, reason: 'folded' });
+    const res = dropItem(state, candidate.id, { archive, sessionId, reason: 'folded', revision });
     if (!res.ok) break;
     evicted.push(candidate.id);
   }
@@ -425,6 +461,27 @@ export function syncStateFromDisk(currentState, workspaceRoot, { archive, sessio
 
     state ??= createEmptyState(sessionId || 'default', policy?.governance?.default_context_window ?? 128000);
 
+    // A single save may change several items and their pin/drop directives.
+    const transaction = { archive, sessionId: state.sessionId, revision: (state.revision ?? 0) + 1 };
+    function recordTextEdit(before, item) {
+      closeVersion({ ...before }, { ...transaction, reason: 'superseded' });
+      item.validFrom = state.revision = transaction.revision;
+      item.validUntil = null;
+      item.updatedAt = state.updatedAt = Date.now();
+      if (item.meta?.sourceLine === before.meta?.sourceLine && item.meta?.sourceLine) {
+        item.meta = { ...item.meta };
+        delete item.meta.sourceLine;
+      }
+      changed = true;
+    }
+    if (changed && sameSession && samePaths && currentState.revision === state.revision) {
+      for (const item of listActiveItems(state)) {
+        const before = findItemInState(currentState, item.id);
+        if (before?.location !== 'active' || before.item.text === item.text) continue;
+        recordTextEdit(before.item, item);
+      }
+    }
+
     // Apply explicit manualOverrides arrays from state.json if edited manually.
     // A new update can reintroduce a previously dropped id even without a file edit.
     const overrides = state.manualOverrides ?? {};
@@ -432,7 +489,7 @@ export function syncStateFromDisk(currentState, workspaceRoot, { archive, sessio
       for (const id of [...overrides.droppedIds]) {
         const found = findItemInState(state, id);
         if (found?.location === 'active') {
-          dropItem(state, id, { archive, sessionId: state.sessionId, reason: 'dropped' });
+          dropItem(state, id, transaction);
           changed = true;
         }
       }
@@ -441,7 +498,7 @@ export function syncStateFromDisk(currentState, workspaceRoot, { archive, sessio
       for (const id of [...overrides.restoredIds]) {
         const found = findItemInState(state, id);
         if (found?.location === 'folded') {
-          restoreItem(state, id, { archive, sessionId: state.sessionId });
+          restoreItem(state, id, transaction);
           changed = true;
         }
       }
@@ -450,7 +507,7 @@ export function syncStateFromDisk(currentState, workspaceRoot, { archive, sessio
       for (const id of overrides.pinnedIds) {
         const found = findItemInState(state, id);
         if (found && (!found.item.pinned || found.location === 'folded')) {
-          pinItem(state, id);
+          pinItem(state, id, transaction);
           changed = true;
         }
       }
@@ -467,18 +524,17 @@ export function syncStateFromDisk(currentState, workspaceRoot, { archive, sessio
         for (const [id, text] of editedTexts) {
           const found = findItemInState(state, id);
           if (found?.location === 'active' && found.item.text !== text) {
+            recordTextEdit({ ...found.item }, found.item);
             found.item.text = text;
-            found.item.updatedAt = Date.now();
-            changed = true;
           }
         }
         for (const directive of actions) {
           if (directive.action === 'pin') {
-            if (pinItem(state, directive.itemId).ok) changed = true;
+            if (pinItem(state, directive.itemId, transaction).ok) changed = true;
           } else if (directive.action === 'drop') {
-            if (dropItem(state, directive.itemId, { archive, sessionId: state.sessionId, reason: 'dropped' }).ok) changed = true;
+            if (dropItem(state, directive.itemId, transaction).ok) changed = true;
           } else if (directive.action === 'restore') {
-            if (restoreItem(state, directive.itemId, { archive, sessionId: state.sessionId }).ok) changed = true;
+            if (restoreItem(state, directive.itemId, transaction).ok) changed = true;
           } else if (directive.action === 'unpin_if_previously_pinned') {
             const found = findItemInState(state, directive.itemId);
             if (found?.location === 'active' && found.item.pinned) {

@@ -160,6 +160,8 @@ function indexDocument(cache, entry, chars) {
 function matches(doc, filters) {
   const { entry } = doc;
   return (!filters.kind || filters.kind === 'all' || entry.kind === filters.kind) &&
+    (filters.asOf == null || (entry.validFrom <= filters.asOf &&
+      (entry.validUntil == null || filters.asOf < entry.validUntil))) &&
     (!filters.tool || filters.tool === doc.tool) &&
     (!filters.errorOnly || doc.error) &&
     (filters.since == null || entry.createdAt >= filters.since) &&
@@ -379,7 +381,13 @@ export class ColdArchive {
       if (entry?.id && cache.byId.has(entry.id)) return copyEntry(cache.byId.get(entry.id));
       const kind = VALID_KINDS.has(entry?.kind) ? entry.kind : 'tool_output';
       const content = String(entry?.content ?? '');
+      const versioned = Number.isSafeInteger(entry?.validFrom) && entry.validFrom >= 0;
+      if (versioned && entry.validUntil != null &&
+          (!Number.isSafeInteger(entry.validUntil) || entry.validUntil < entry.validFrom)) return null;
+      // A restored item may be dropped again with byte-identical content.
+      const version = versioned ? JSON.stringify([entry.itemId, entry.validFrom, entry.validUntil]) : '';
       const hash = createHash('sha256')
+        .update(version)
         .update(`${kind}\0${entry?.target ?? ''}\0${content}`)
         .digest('hex');
       const id = entry?.id || `rec_${hash.slice(0, 12)}`;
@@ -398,6 +406,7 @@ export class ColdArchive {
         ...(typeof entry?.filePath === 'string' && { filePath: entry.filePath }),
         ...(typeof entry?.isError === 'boolean' && { isError: entry.isError }),
         itemId: entry?.itemId ? String(entry.itemId) : undefined,
+        ...(versioned && { validFrom: entry.validFrom, validUntil: entry.validUntil ?? null }),
         supersededBy: entry?.supersededBy ? String(entry.supersededBy) : undefined,
         turn: Number.isSafeInteger(entry?.turn) ? entry.turn : undefined,
         chars: countChars(content),
@@ -457,8 +466,11 @@ export class ColdArchive {
 
   search(sessionId, {
     query = '', kind = 'all', entryId, offset, limit, maxHits = 8, maxTotalChars = Infinity,
-    toolName, filePath, errorOnly, since, until,
+    toolName, filePath, errorOnly, since, until, asOf,
   } = {}) {
+    if (asOf != null && (!Number.isSafeInteger(asOf) || asOf < 0)) {
+      return { found: false, hits: [], error: 'asOf must be a non-negative integer revision' };
+    }
     const needle = !entryId && offset == null ? query?.trim() : '';
     // Leave direct pagination at 2K. A standalone keyword lookup can show the
     // full surrounding record up to the default recall budget.
@@ -468,7 +480,7 @@ export class ColdArchive {
     if (maxTotalChars <= 0) return { found: false, hits: [] };
     const filters = {
       kind: entryId ? 'all' : kind, tool: toolName?.trim().toLowerCase(),
-      path: normalizePath(filePath), errorOnly, since, until,
+      path: normalizePath(filePath), errorOnly, since, until, asOf,
     };
     const page = (doc, size, score, position = 0) => {
       const { id, kind, title, target, summary, supersededBy, createdAt, content } = doc.entry;
@@ -487,12 +499,21 @@ export class ColdArchive {
       }
       return {
         id, kind, title, target, summary, supersededBy, createdAt,
+        ...(asOf != null && { validFrom: doc.entry.validFrom, validUntil: doc.entry.validUntil }),
         ...(score !== undefined && { score }),
         ...sliceByCodePoints(content ?? '', start, size, doc.chars),
       };
     };
     if (entryId) {
-      const doc = this.#find(sessionId, entryId);
+      let doc = this.#find(sessionId, entryId);
+      // Legacy lookup deliberately keeps the first record for an item id.
+      // Historical lookup must also consider later incarnations of that item.
+      if (asOf != null && doc && !matches(doc, filters)) {
+        for (const { docs } of this.#lineage(sessionId)) {
+          doc = docs.find(d => (d.entry.itemId === entryId || d.entry.id === entryId) && matches(d, filters));
+          if (doc) break;
+        }
+      }
       if (!doc || !matches(doc, filters)) {
         return { found: false, hits: [], error: `entryId "${entryId}" not found in session cold archive` };
       }
@@ -545,6 +566,7 @@ export function createContextRecallTool({ archive, getSessionId, policyPath, log
         errorOnly: { type: 'boolean', description: '仅返回标记为错误或含错误信号的记录。' },
         since: { type: 'integer', description: '起始时间（含），Unix 毫秒。' },
         until: { type: 'integer', description: '结束时间（含），Unix 毫秒。' },
+        asOf: { type: 'integer', minimum: 0, description: '仅检索在指定简报修订版有效的冷归档条目，含起始版，不含结束版。' },
         entryId: {
           type: 'string',
           description: '冷归档条目 ID（如 rec_xxx），用于精确按分页取回原文。',
@@ -629,6 +651,7 @@ export function createContextRecallTool({ archive, getSessionId, policyPath, log
           errorOnly: args.errorOnly,
           since: args.since,
           until: args.until,
+          asOf: args.asOf,
           offset,
           limit,
           maxTotalChars: Math.min(requestedLimit ?? maxChars, maxChars),

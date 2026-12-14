@@ -2,6 +2,7 @@ import { posix, win32 } from 'node:path';
 import { classifyTaskPhase } from './governor.mjs';
 import { DEFAULT_CONTEXT_POLICY, loadContextPolicy, runFailOpenSync } from './policy.mjs';
 import { hasErrorSignal } from './recall.mjs';
+import { differentialKey, differentialSummary } from './tool-dedup.mjs';
 
 const DEFAULT_READ_ONLY_TOOLS = new Set([
   'read', 'read_file', 'grep', 'glob', 'list_files', 'list_directory', 'search_files',
@@ -258,7 +259,7 @@ function recordWrite(writes, call, row, index) {
   }
 }
 
-function collectObservations(rows, session, keep) {
+function collectObservations(rows, session, keep, generation) {
   const users = [], outputs = [];
   const calls = new Map(), writes = new Map();
   for (let i = 0; i < rows.length; i++) {
@@ -277,8 +278,19 @@ function collectObservations(rows, session, keep) {
     }
     const callId = session ? row.toolCallId : row.call_id;
     const call = calls.get(callId);
-    outputs.push({ index: i, callId, call });
-    if (call && FILE_WRITE_RE.test(call.name)) recordWrite(writes, call, row, i);
+    outputs.push({ index: i, callId, call, round: users.length || outputs.length + 1 });
+    if (!generation && call && FILE_WRITE_RE.test(call.name)) recordWrite(writes, call, row, i);
+  }
+
+  if (generation) {
+    // A user turn may contain multiple tools. Only streams without turn markers
+    // count individual results. Defer stale reads until their generation closes.
+    const total = users.length || outputs.length;
+    const frozen = Math.floor(Math.max(0, total - keep) / generation) * generation;
+    const boundary = frozen === 0 ? 0 : users.length
+      ? users[frozen] ?? rows.length
+      : outputs[frozen - 1].index + 1;
+    return { outputs, writes, boundary, users, checkpoint: frozen + keep };
   }
 
   // Function-call streams may not have a user message per round. Retain
@@ -288,7 +300,135 @@ function collectObservations(rows, session, keep) {
   const boundary = keep === 0 ? rows.length : userBoundary && toolBoundary
     ? Math.min(userBoundary, toolBoundary)
     : userBoundary || toolBoundary;
-  return { outputs, writes, boundary };
+  return { outputs, writes, boundary, users, checkpoint: users.length || outputs.length };
+}
+
+function messageText(row) {
+  if (Array.isArray(row.content)) return row.content.map(block => block?.text ?? '').join('\n');
+  return String(row.output ?? row.content ?? row.text ?? '');
+}
+
+function recallTargets(call, row, options) {
+  const args = parseCallArgs(call);
+  const text = messageText(row);
+  if (/^冷归档中未找到|^冷检索/u.test(text)) return [];
+  if (text.trimStart().startsWith('{')) {
+    try {
+      const value = JSON.parse(text);
+      if (Array.isArray(value.hits)) return value.hits.map(hit => hit?.target);
+    } catch { /* A rendered excerpt need not be JSON. */ }
+  }
+  const targets = [...text.matchAll(/^\[[^\]\n]+\] \(tool_output\) [^|\n]+ \| (.+)$/gmu)].map(m => m[1]);
+  if (!targets.length) targets.push((args?.entryId && options.resolveRecall?.(args.entryId)) || fileArgument(args) || args?.query);
+  return targets;
+}
+
+function targetKey(call) {
+  const args = parseCallArgs(call);
+  return fileKey(fileArgument(args) ?? args?.url ?? args?.query ?? args?.pattern ?? args?.command ?? args?.cmd ?? args?.SearchDirectory);
+}
+
+function hotObservationIndices(rows, { users, outputs, checkpoint }, options, { obs, foldable, shells }) {
+  // Sum ACT-R contributions directly from transcript timestamps. Re-projecting
+  // the same history must not register extra accesses or advance the clock.
+  const activation = new Map(), aliases = new Map(), recalled = new Map();
+  const candidates = new Map();
+  function access(key, round, weight = 1) {
+    if (!key || round > checkpoint) return;
+    const strength = weight / Math.sqrt(Math.max(1, checkpoint - round));
+    activation.set(key, (activation.get(key) ?? 0) + strength);
+  }
+  for (const { call, index, round } of outputs) {
+    if (!call || failedResult(rows[index])) continue;
+    // A live read moves protection forward without changing the checkpoint ranking.
+    if (round > checkpoint) {
+      if (call.name !== 'context_recall' && isFoldableToolCall(call, foldable, shells)) {
+        const candidate = candidates.get(targetKey(call));
+        if (candidate) candidate.index = index;
+      }
+      continue;
+    }
+    if (FILE_WRITE_RE.test(call.name)) {
+      const edits = new Map();
+      recordWrite(edits, call, rows[index], index);
+      for (const key of edits.keys()) access(key, round);
+    } else if (call.name === 'context_recall') {
+      // A successful retrieval is both a lookup and a fresh presentation.
+      for (const key of new Set(recallTargets(call, rows[index], options).map(fileKey))) {
+        access(key, round, 2);
+        recalled.set(key, round);
+      }
+    } else {
+      const key = targetKey(call);
+      if (!key) continue;
+      access(key, round);
+      if (isFoldableToolCall(call, foldable, shells)) candidates.set(key, { index, checkpointIndex: index });
+      const full = key.replaceAll('\\', '/');
+      aliases.set(full, key);
+    }
+  }
+  // A short filename is safe only when there is a single matching path.
+  for (const [full, key] of aliases) {
+    const base = full.split('/').at(-1);
+    if (base && base !== full) {
+      if (!aliases.has(base)) aliases.set(base, key);
+      else if (aliases.get(base) !== key) aliases.set(base, null);
+    }
+  }
+  for (const [target, round] of options.recentRecalls ?? []) {
+    const key = fileKey(target);
+    if ((recalled.get(key) ?? -1) < round) access(key, round, 2);
+  }
+  const markers = users.length ? users : outputs.map(o => o.index);
+  let round = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (markers[round] === i) round++;
+    if (round > checkpoint) break;
+    const row = rows[i];
+    if (!['assistant', 'user'].includes(row?.role) || ['runtime-context', 'skill-invocation'].includes(row.source?.kind)) continue;
+    let text = messageText(row).replaceAll('\\', '/');
+    if (!text) continue;
+    if (process.platform === 'win32') text = text.toLowerCase();
+    const mentioned = new Set();
+    for (const [alias, key] of aliases) {
+      if (!key || mentioned.has(key)) continue;
+      for (let at = text.indexOf(alias); at >= 0; at = text.indexOf(alias, at + 1)) {
+        if (at && /[\w./-]/u.test(text[at - 1]) && text.slice(at - 2, at) !== './') continue;
+        if (/^[\w/-]|^\.\w/u.test(text.slice(at + alias.length, at + alias.length + 2))) continue;
+        mentioned.add(key);
+        access(key, round);
+        break;
+      }
+    }
+  }
+  const defaults = DEFAULT_CONTEXT_POLICY.observation_masking;
+  const threshold = obs.working_set_hot_threshold ?? defaults.working_set_hot_threshold;
+  const limit = obs.working_set_max_hot_targets ?? defaults.working_set_max_hot_targets;
+  const ranked = [];
+  for (const [key, candidate] of candidates) {
+    const strength = activation.get(key);
+    if (Math.log(strength) >= threshold) ranked.push({ ...candidate, strength });
+  }
+  ranked.sort((a, b) => b.strength - a.strength || b.checkpointIndex - a.checkpointIndex);
+  return new Set(ranked.slice(0, limit).map(item => item.index));
+}
+
+function archivedBaselines(outputs, entries) {
+  const snapshots = new Map();
+  const current = new Set(outputs.map(o => 'source:' + o.callId));
+  for (const entry of entries ?? []) {
+    const key = entry.tags?.find(tag => tag.startsWith('mdl:'));
+    const source = entry.tags?.find(tag => tag.startsWith('source:'));
+    // Replaying a complete request must never compare its first output
+    // against itself or a later version from the same transcript.
+    if (key && source && !current.has(source)) snapshots.set(key, entry.content);
+    // Legacy masking stored only an 80-character display path. Never infer
+    // a range, a shell command or a potentially truncated path from it.
+    if (!key && FILE_READ_RE.test(entry.toolName ?? entry.title) && entry.target && entry.target.length < 80) {
+      snapshots.set(differentialKey(fileKey(entry.target), entry.title, {}), entry.content);
+    }
+  }
+  return snapshots;
 }
 
 function foldObservations(rows, options, key) {
@@ -300,47 +440,87 @@ function foldObservations(rows, options, key) {
 
   return runFailOpenSync(() => {
     const keep = options.keepRecentRounds ?? obs.keep_recent_rounds ?? 3;
-    const { outputs, writes, boundary } = collectObservations(rows, session, keep);
-    if (!boundary && !writes.size) return unchanged;
+    const generation = obs.freeze_generation_rounds ?? 0;
+    const history = collectObservations(rows, session, keep, generation);
+    const { outputs, writes, boundary, users } = history;
+    const adaptive = obs.adaptive_working_set === true;
+    if (adaptive) options.onRound?.(users.length || outputs.length, history.checkpoint);
+    const mdl = obs.mdl_diff_memory === true && policy.cold_archive?.enabled !== false &&
+      (typeof options.onMasked === 'function' || (session && typeof options.onMaskedMessage === 'function'));
+    if (!boundary && !writes.size && !mdl) return unchanged;
+    const snapshots = mdl && archivedBaselines(outputs, options.archivedOutputs?.());
 
     const minBytes = options.minBytes ?? obs.min_bytes ?? 1200;
     const excerptChars = options.summaryExcerptChars ?? obs.summary_excerpt_chars ?? 120;
     const preserveErrors = options.preserveErrors ?? obs.preserve_error_outputs ?? true;
     const foldable = toolSet(obs.foldable_tools, DEFAULT_READ_ONLY_TOOLS);
     const shells = toolSet(obs.shell_log_tools, DEFAULT_SHELL_LOG_TOOLS);
-    const phase = options.taskPhase ?? classifyTaskPhase(rows);
+    const hot = adaptive && hotObservationIndices(rows, history, options, { obs, foldable, shells });
+    // A new debug/verify hint in the live tail must not unfold the frozen prefix.
+    const phase = generation
+      ? classifyTaskPhase(rows.slice(Math.max(0, boundary - 24), boundary))
+      : options.taskPhase ?? classifyTaskPhase(rows);
     const maskedItems = [];
     let next, removedBytes = 0;
 
     for (const { index, callId, call } of outputs) {
       if (!call) continue;
       const toolName = call.name;
-      if (index >= boundary) {
-        if (!writes.size || !FILE_READ_RE.test(toolName)) continue;
-        const lastWrite = writes.get(fileKey(fileArgument(parseCallArgs(call))));
-        if (lastWrite === undefined || lastWrite <= index) continue;
-      }
-      if (!isFoldableToolCall(call, foldable, shells, phase)) continue;
+      const read = FILE_READ_RE.test(toolName);
+      const shell = shells.has(toolName);
+      const candidate = mdl && (read || shell) && isFoldableToolCall(call, foldable, shells);
+      const stale = writes.size && read && writes.get(fileKey(fileArgument(parseCallArgs(call)))) > index;
+      const protectedRead = hot && hot.has(index);
+      const fold = !protectedRead && (index < boundary || stale) && isFoldableToolCall(call, foldable, shells, phase);
+      if (!candidate && !fold) continue;
       const row = rows[index];
-      if ((preserveErrors || phase === 'debug') && failedResult(row)) continue;
       if (session ? !Array.isArray(row.content) || row.content.some(b => b?.type !== 'text')
           : typeof row.output !== 'string') continue;
       const info = outputInfo(row, session ? row.content : undefined);
       const { output, bytes } = info;
-      if (bytes < minBytes || !output || isAlreadyFolded(output)) continue;
-      if ((preserveErrors || phase === 'debug') && ERROR_OUTPUT_RE.test(output)) continue;
-      if (phase === 'debug' && (info.hasError ??= hasErrorSignal(output))) continue;
+      if (!output) continue;
+      const projected = isAlreadyFolded(output) || (mdl && output.startsWith('[MDL-DIFF]'));
+      const error = failedResult(row) || ERROR_OUTPUT_RE.test(output);
+      let diff, snapshotKey;
+      if (candidate && (shell || !error)) {
+        const args = parseCallArgs(call);
+        const file = read && fileKey(fileArgument(args));
+        if (file || shell) {
+          snapshotKey = differentialKey(file, toolName, args);
+          if (projected) {
+            const id = /\brecall=([\w-]+)/u.exec(output)?.[1];
+            const original = id && options.resolveOutput?.(id);
+            if (original) snapshots.set(snapshotKey, original);
+          } else {
+            const before = snapshots.get(snapshotKey);
+            snapshots.set(snapshotKey, output);
+            if (before && !protectedRead) diff = differentialSummary(before, output, shell, error);
+          }
+        }
+      }
+      if (projected) continue;
+      if (!diff) {
+        if (!fold || bytes < minBytes) continue;
+        if ((preserveErrors || phase === 'debug') && error) continue;
+        if (phase === 'debug' && (info.hasError ??= hasErrorSignal(output))) continue;
+      }
 
       const chars = info.chars ??= countChars(output);
       const target = extractCallTarget(call);
+      const delta = diff && '[MDL-DIFF] ' + target + ': ' + diff;
+      if (delta && Buffer.byteLength(delta) >= bytes) continue;
       const excerpt = excerptFor(info, excerptChars);
       const item = { callId, toolName, target, chars, bytes, excerpt, output };
+      if (snapshotKey) item.snapshotKey = snapshotKey;
+      if (adaptive || mdl) item.archiveTarget = fileArgument(parseCallArgs(call)) ?? target;
       const archived = session && typeof options.onMaskedMessage === 'function'
         ? options.onMaskedMessage(item, row)
         : typeof options.onMasked === 'function' ? options.onMasked(item) : undefined;
       const recallId = typeof archived === 'string' && archived ? archived : undefined;
+      if (diff && !recallId) continue;
       const recallTag = recallId ? `, recall=${recallId}` : '';
-      const summary = `[Folded ${toolName}${target ? `(${target})` : ''}, ${chars} chars, ${bytes} bytes${recallTag}: ${excerpt}]`;
+      const summary = delta ? delta + recallTag
+        : `[Folded ${toolName}${target ? `(${target})` : ''}, ${chars} chars, ${bytes} bytes${recallTag}: ${excerpt}]`;
       const summaryBytes = Buffer.byteLength(summary);
       if (summaryBytes >= bytes) continue;
 

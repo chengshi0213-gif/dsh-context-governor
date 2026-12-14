@@ -11,6 +11,11 @@ export const DEFAULT_CONTEXT_POLICY = Object.freeze({
   observation_masking: {
     enabled: true,
     keep_recent_rounds: 3,
+    freeze_generation_rounds: 0,
+    adaptive_working_set: false,
+    working_set_hot_threshold: 0.35,
+    working_set_max_hot_targets: 2,
+    mdl_diff_memory: false,
     min_bytes: 1200,
     max_single_tool_bytes: 131072,
     summary_excerpt_chars: 140,
@@ -32,6 +37,8 @@ export const DEFAULT_CONTEXT_POLICY = Object.freeze({
     trigger_on_topic_shift: true,
     active_items_soft_min: 5,
     active_items_soft_max: 8,
+    negative_experience_ledger: false,
+    negative_experience_max_items: 3,
     compact_bypass_models: [],
     allow_fallback_to_native_codex: false,
     compact_timeout_ms: 35000,
@@ -101,6 +108,21 @@ export function validateContextPolicy(raw) {
   }
 
   const keepRecentRounds = assertPositiveInt(obsRaw.keep_recent_rounds ?? base.observation_masking.keep_recent_rounds, 1, 'observation_masking.keep_recent_rounds');
+  const {
+    freeze_generation_rounds: generation = base.observation_masking.freeze_generation_rounds,
+    adaptive_working_set: adaptive = base.observation_masking.adaptive_working_set,
+    working_set_hot_threshold: threshold = base.observation_masking.working_set_hot_threshold,
+    working_set_max_hot_targets: maxHotTargets = base.observation_masking.working_set_max_hot_targets,
+    mdl_diff_memory: differential = base.observation_masking.mdl_diff_memory,
+  } = obsRaw;
+  if (typeof adaptive !== 'boolean') throw new Error('context-policy: observation_masking.adaptive_working_set must be a boolean');
+  if (!Number.isFinite(threshold)) throw new Error('context-policy: observation_masking.working_set_hot_threshold must be a finite number');
+  if (typeof differential !== 'boolean') throw new Error('context-policy: observation_masking.mdl_diff_memory must be a boolean');
+  const {
+    negative_experience_ledger: ledger = base.governance.negative_experience_ledger,
+    negative_experience_max_items: maxFailures = base.governance.negative_experience_max_items,
+  } = govRaw;
+  if (typeof ledger !== 'boolean') throw new Error('context-policy: governance.negative_experience_ledger must be a boolean');
   const minBytes = assertPositiveInt(obsRaw.min_bytes ?? base.observation_masking.min_bytes, 64, 'observation_masking.min_bytes');
   const maxSingleToolBytes = assertPositiveInt(obsRaw.max_single_tool_bytes ?? base.observation_masking.max_single_tool_bytes, 1024, 'observation_masking.max_single_tool_bytes');
   const summaryExcerptChars = assertPositiveInt(obsRaw.summary_excerpt_chars ?? base.observation_masking.summary_excerpt_chars, 40, 'observation_masking.summary_excerpt_chars');
@@ -129,6 +151,11 @@ export function validateContextPolicy(raw) {
     observation_masking: {
       enabled: obsRaw.enabled !== false,
       keep_recent_rounds: keepRecentRounds,
+      freeze_generation_rounds: assertPositiveInt(generation, 0, 'observation_masking.freeze_generation_rounds'),
+      adaptive_working_set: adaptive,
+      working_set_hot_threshold: threshold,
+      working_set_max_hot_targets: assertPositiveInt(maxHotTargets, 1, 'observation_masking.working_set_max_hot_targets'),
+      mdl_diff_memory: differential,
       min_bytes: minBytes,
       max_single_tool_bytes: maxSingleToolBytes,
       summary_excerpt_chars: summaryExcerptChars,
@@ -145,6 +172,8 @@ export function validateContextPolicy(raw) {
       trigger_on_topic_shift: govRaw.trigger_on_topic_shift !== false,
       active_items_soft_min: softMin,
       active_items_soft_max: softMax,
+      negative_experience_ledger: ledger,
+      negative_experience_max_items: assertPositiveInt(maxFailures, 1, 'governance.negative_experience_max_items'),
       compact_bypass_models: bypassModels,
       allow_fallback_to_native_codex: false,
       compact_timeout_ms: assertPositiveInt(govRaw.compact_timeout_ms ?? base.governance.compact_timeout_ms, 1000, 'governance.compact_timeout_ms'),

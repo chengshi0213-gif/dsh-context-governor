@@ -114,6 +114,7 @@ export function apply(ctx, options = {}) {
   const pending = new Map();
   const workspaces = new Map();
   const seenUserMessages = new Map();
+  const workingSets = new Map();
   let lastSessionId = 'default';
 
   // Synchronous actions stay synchronous when idle. A rejected cycle must not
@@ -176,12 +177,26 @@ export function apply(ctx, options = {}) {
   }
 
   // Expose lightweight recall tool (read-only).
-  const disposeRecall = ctx.tools.register(createContextRecallTool({
+  const recallTool = createContextRecallTool({
     archive,
     getSessionId: () => lastSessionId,
     policyPath,
     logger,
-  }));
+  });
+  const executeRecall = recallTool.execute;
+  recallTool.execute = async (args, exec = {}) => {
+    const id = String(exec.sessionId ?? exec.agent?.session?.id ?? lastSessionId);
+    const result = await executeRecall(args, exec);
+    // The host can request another projection before appending the tool result.
+    const working = workingSets.get(id);
+    if (working && result.found) {
+      for (const hit of result.hits) {
+        if (hit.kind === 'tool_output' && hit.target) working.recalls.set(hit.target, working.round);
+      }
+    }
+    return result;
+  };
+  const disposeRecall = ctx.tools.register(recallTool);
   if (typeof disposeRecall === 'function') ctx.on('dispose', disposeRecall);
 
   // Static tool guidance only when context_recall is in the tool set (keeps prefix stable).
@@ -223,6 +238,41 @@ export function apply(ctx, options = {}) {
     }, decision, logger, 'agent_pre_step', loadContextPolicy({ policyPath, logger }).policy);
   });
 
+  function projectionOptions(sessionId, policy) {
+    const obs = policy.observation_masking;
+    if (!obs.adaptive_working_set) workingSets.delete(sessionId);
+    else if (!workingSets.has(sessionId)) workingSets.set(sessionId, { round: 0, recalls: new Map() });
+    const working = workingSets.get(sessionId);
+    return {
+      recentRecalls: working?.recalls,
+      onRound(round, checkpoint) {
+        working.round = round;
+        for (const [target, at] of working.recalls) {
+          if (at > round || checkpoint - at > 1) working.recalls.delete(target);
+        }
+      },
+      resolveRecall: id => archive.getEntry(sessionId, id)?.target,
+      resolveOutput: id => archive.getEntry(sessionId, id)?.content,
+      archivedOutputs: () => archive.listEntries(sessionId, { kind: 'tool_output', includeParents: false }),
+      onMaskedMessage({ callId, toolName, target, archiveTarget, excerpt, output, snapshotKey }, message) {
+        if (!policy.cold_archive.enabled) throw new Error('cold archive disabled');
+        const key = archiveTarget || target || callId || toolName;
+        const cached = maskedIds.get(message);
+        // Reuse only the content-derived id. The archive still validates the file on every lookup.
+        const id = cached && cached.target === key && cached.output === output ? cached.id : undefined;
+        const tags = ['masked', toolName];
+        if (snapshotKey) tags.push(snapshotKey, 'source:' + callId);
+        const entry = archive.archiveEntry(sessionId, {
+          id, kind: 'tool_output', title: toolName, target: key,
+          summary: excerpt, tags, content: output,
+        });
+        if (!entry?.id) throw new Error('cold archive write failed');
+        if (!id && message) maskedIds.set(message, { target: key, output, id: entry.id });
+        return entry.id;
+      },
+    };
+  }
+
   async function prepareRequest(request) {
     if (!request.sessionId || request.purpose === 'compaction') return request;
     const { policy, error } = loadContextPolicy({ policyPath, logger });
@@ -237,22 +287,14 @@ export function apply(ctx, options = {}) {
         taskPhase,
         policy,
         logger,
-        onMaskedMessage: ({ callId, toolName, target, excerpt, output }, message) => {
-          if (!policy.cold_archive.enabled) throw new Error('cold archive disabled');
-          const key = target || callId || toolName;
-          const cached = maskedIds.get(message);
-          // Reuse only the content-derived id. The archive still validates the file on every lookup.
-          const id = cached && cached.target === key && cached.output === output ? cached.id : undefined;
-          const entry = archive.archiveEntry(sessionId, {
-            id, kind: 'tool_output', title: toolName, target: key,
-            summary: excerpt, tags: ['masked', toolName], content: output,
-          });
-          if (!entry?.id) throw new Error('cold archive write failed');
-          if (!id) maskedIds.set(message, { target: key, output, id: entry.id });
-          return entry.id;
-        },
+        ...projectionOptions(sessionId, policy),
       });
-      const messages = masked.messages.filter(message => !['runtime-context', 'skill-invocation'].includes(message.source?.kind));
+      const isHistory = message => !['runtime-context', 'skill-invocation'].includes(message.source?.kind);
+      const messages = masked.messages.filter(isHistory);
+      // A first request can already contain frozen results. Inspect originals
+      // locally for diagnostics, keeping the compaction input masked.
+      const observations = policy.governance.negative_experience_ledger && masked.foldedCount
+        ? request.messages.filter(isHistory) : messages;
       const latestUser = messages.findLast(message => message.role === 'user' && (!message.source || message.source.kind === 'user'));
       const seen = seenUserMessages.get(sessionId) ?? new WeakSet();
       const freshUserInput = latestUser && !seen.has(latestUser);
@@ -263,7 +305,7 @@ export function apply(ctx, options = {}) {
       const activeTokens = Math.ceil(serializedMessageLength(masked.messages, request.appendOnlyHistory) / 4);
       const cycle = await runGovernanceCycle({
         syncedState: previous, policy, taskPhase,
-        sessionId, workspaceRoot, messages, activeTokens, contextWindow, boundary,
+        sessionId, workspaceRoot, messages, observations, activeTokens, contextWindow, boundary,
         maskedStats: masked.foldedCount ? { count: masked.foldedCount, bytesSaved: masked.removedBytes } : undefined,
         llmCompact: makeLlmCompactBridge(ctx),
         archive, policyPath, signal: request.signal, logger,
@@ -275,16 +317,17 @@ export function apply(ctx, options = {}) {
         seenUserMessages.set(sessionId, seen);
       }
       if (cycle?.state) sessionStates.set(sessionId, { root: workspaceRoot, state: cycle.state });
+      const mdl = policy.observation_masking.enabled && policy.observation_masking.mdl_diff_memory;
       if (request.appendOnlyHistory) {
         const dynamics = request.messages.findLast(message => message.source?.kind === 'runtime-context');
         const dshTailContext = dynamics?.content?.map(block => block.text ?? '').filter(Boolean).join('\n');
         const outgoing = deduplicateToolResults(retireHistory(
           masked.messages.filter(message => message.source?.kind !== 'runtime-context'),
           cycle?.state ?? previous,
-        ));
+        ), { mdl });
         return { ...request, messages: outgoing, dshTailContext };
       }
-      const outgoing = deduplicateToolResults(retireHistory(masked.messages, cycle?.state ?? previous));
+      const outgoing = deduplicateToolResults(retireHistory(masked.messages, cycle?.state ?? previous), { mdl });
       return outgoing !== request.messages ? { ...request, messages: outgoing } : request;
     }, request, logger, 'prepare_request', policy));
   }
@@ -424,6 +467,7 @@ export function apply(ctx, options = {}) {
         workspaces.delete(key);
         receipts.delete(key);
         seenUserMessages.delete(key);
+        workingSets.delete(key);
         if (lastSessionId === key) lastSessionId = 'default';
         for (const [childId, parentId] of parents) if (String(parentId) === key) parents.delete(childId);
       });
@@ -445,7 +489,15 @@ export function apply(ctx, options = {}) {
     getState: (sessionId = lastSessionId, workspaceRoot = workspaceFor(sessionId)) =>
       readState(sessionId, workspaceRoot, loadContextPolicy({ policyPath, logger }).policy),
     action,
-    foldOlderReadOnlyToolOutputs: (input, opts) => foldOlderReadOnlyToolOutputs(input, { policyPath, logger, ...opts }),
+    foldOlderReadOnlyToolOutputs(input, opts = {}) {
+      const policy = opts?.policy ?? loadContextPolicy({ policyPath: opts?.policyPath ?? policyPath, logger }).policy;
+      const obs = policy.observation_masking;
+      if (opts?.sessionId && (obs?.mdl_diff_memory || obs?.adaptive_working_set)) {
+        const hooks = projectionOptions(String(opts.sessionId), policy);
+        return foldOlderReadOnlyToolOutputs(input, { policy, logger, ...hooks, onMasked: hooks.onMaskedMessage, ...opts });
+      }
+      return foldOlderReadOnlyToolOutputs(input, { policy, logger, ...opts });
+    },
     limitToolResults,
     compactReadOnlyHistory,
     prepareSubagentInput: (opts) => {

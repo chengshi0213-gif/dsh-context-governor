@@ -171,6 +171,7 @@ function compareSlots(old, next) {
 
 export function isSupersedeConflict(existingItem, newItem) {
   if (!existingItem || existingItem.status !== 'active' || !newItem) return false;
+  if (existingItem.meta?.negativeExperience || newItem.meta?.negativeExperience) return false;
   if (newItem.supersedes && newItem.supersedes === existingItem.id) return true;
   if (existingItem.text.trim() === newItem.text.trim()) return false;
   const sameTopic = newItem.topicKey && newItem.topicKey === existingItem.topicKey && !GENERIC_TOPIC.test(newItem.topicKey);
@@ -203,26 +204,46 @@ export function isSupersedeConflict(existingItem, newItem) {
  * Apply new structured items to the 5-block active brief, automatically
  * superseding conflicting old items and settling them into the cold archive.
  */
-export function applyStructuredUpdates(state, updates = [], { archive, sessionId, policy } = {}) {
+export function applyStructuredUpdates(state, updates = [], {
+  archive, sessionId = state.sessionId, policy, revision = (state.revision ?? 0) + 1,
+} = {}) {
   const gov = policy?.governance ?? DEFAULT_CONTEXT_POLICY.governance;
+  const transaction = { archive, sessionId, revision };
   const supersededIds = [];
   const addedOrUpdated = [];
+  const decisions = state.blocks.decisions_pitfalls;
 
   for (const raw of updates) {
+    if (gov.negative_experience_ledger && raw?.resolveNegativeTarget) {
+      for (const item of [...decisions]) {
+        if (!item.meta?.negativeExperience || item.meta.targetKey !== raw.resolveNegativeTarget) continue;
+        item.meta.resolved = true;
+        dropItem(state, item.id, { ...transaction, reason: 'folded' });
+      }
+      continue;
+    }
     if (!raw || !BLOCK_KEYS.includes(raw.block) || typeof raw.text !== 'string' || !raw.text.trim()) continue;
+    if (raw.meta?.negativeExperience &&
+        decisions.some(item => item.meta?.fingerprint === raw.meta.fingerprint)) continue;
     const text = raw.text.trim();
     const inferred = text.split(/[:：](?![\\/])/u, 2);
     const topicKey = typeof raw.topicKey === 'string' && raw.topicKey.trim()
       ? raw.topicKey.trim()
       : (inferred.length > 1 ? inferred[0].trim().slice(0, 48) : undefined);
 
-    const candidateId = raw.id || makeItemId(raw.block, topicKey || text);
+    // The fingerprint identifies a failure, but a recurrence after resolution
+    // needs its own id for manual actions, even inside the same transaction.
+    const candidateId = raw.meta?.negativeExperience
+      ? ['fail', raw.meta.fingerprint, revision, state.foldedOrSuperseded.length].join('-')
+      : raw.id || makeItemId(raw.block, topicKey || text);
     const candidate = {
       id: candidateId,
       block: raw.block,
       text,
       ...(topicKey ? { topicKey } : {}),
       status: 'active',
+      validFrom: revision,
+      validUntil: null,
       pinned: raw.pinned === true,
       meta: raw.meta,
       updatedAt: Date.now(),
@@ -240,8 +261,7 @@ export function applyStructuredUpdates(state, updates = [], { archive, sessionId
         if (existing.id === candidate.id) continue;
         if (conflict) {
           const dropRes = dropItem(state, existing.id, {
-            archive,
-            sessionId: sessionId || state.sessionId,
+            ...transaction,
             reason: 'superseded',
             supersededBy: candidate.id,
           });
@@ -255,38 +275,118 @@ export function applyStructuredUpdates(state, updates = [], { archive, sessionId
       (raw.block === 'files_status' && topicKey && item.topicKey === topicKey));
     if (sameIdx >= 0) {
       const prev = list[sameIdx];
-      list[sameIdx] = {
+      const next = {
         ...prev,
         ...candidate,
         meta: candidate.meta ?? prev.meta,
         id: prev.id,
         pinned: prev.pinned || candidate.pinned,
       };
-      addedOrUpdated.push(list[sameIdx].id);
+      if (prev.text !== text && !candidate.meta && prev.meta?.sourceLine) {
+        next.meta = { ...prev.meta };
+        delete next.meta.sourceLine;
+      }
+      if (prev.text !== text || prev.meta?.sourceLine !== next.meta?.sourceLine) {
+        dropItem(state, prev.id, { ...transaction, reason: 'superseded', replacement: next });
+      } else {
+        next.validFrom = prev.validFrom ?? 0;
+        list[sameIdx] = next;
+      }
+      addedOrUpdated.push(next.id);
     } else {
       list.push(candidate);
       addedOrUpdated.push(candidate.id);
     }
   }
 
-  const evicted = enforceActiveSoftCap(state, {
+  const evicted = [];
+  if (gov.negative_experience_ledger) {
+    const failures = decisions.filter(item => item.meta?.negativeExperience);
+    let excess = failures.length - (gov.negative_experience_max_items ?? 3);
+    for (const item of failures) {
+      if (excess <= 0) break;
+      if (item.pinned) continue;
+      dropItem(state, item.id, { ...transaction, reason: 'folded' });
+      evicted.push(item.id);
+      excess--;
+    }
+  }
+  evicted.push(...enforceActiveSoftCap(state, {
+    ...transaction,
     softMax: gov.active_items_soft_max ?? 8,
-    archive,
-    sessionId: sessionId || state.sessionId,
-  });
+  }));
 
   if (archive && sessionId) {
     state.stats.coldEntriesCount = archive.countEntries?.(sessionId) ?? archive.listEntries(sessionId).length;
   }
-  state.revision = (state.revision ?? 0) + 1;
+  state.revision = revision;
   state.updatedAt = Date.now();
   return { supersededIds, addedOrUpdated, evicted };
+}
+
+function redactAttempt(value) {
+  return String(value)
+    .replace(/(https?:\/\/)[^/\s@]+@/giu, '$1[redacted]@')
+    .replace(/\b(?:Bearer|Basic)\s+[\w.+/=~-]+/giu, '[redacted]')
+    .replace(/((?:\b[\w-]*(?:token|password|passwd|secret|api[_-]?key|authorization|access[_-]?key)|--key)["']?\s*(?:[:=]\s*|\s+))(?:"[^"]*"|'[^']*'|[^\s,;&]+)/giu, '$1[redacted]')
+    .replace(/\b(?:sk-[\w-]{6,}|gh[pousr]_[\w-]+|github_pat_[\w-]+|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/gu, '[redacted]')
+    .replace(/\[(PIN|DROP|RESTORE)\]/giu, '($1)')
+    .replace(/\s+/gu, ' ').trim();
+}
+
+const DIAGNOSTIC = /^\s*(?:\[DSH 工具执行失败\]|(?:\w*error|\w*exception|fatal|panic|traceback|ERR_\w+|ENOENT|EACCES|EPERM)\b|npm ERR!|permission denied|拒绝访问|错误[:：]|失败[:：])|\b(?:error TS\d+|HTTP [45]\d\d)\b/imu;
+const FAILURE_SUMMARY = /^\s*(?:failed|FAIL)\b|\b(?:[1-9]\d* (?:tests? )?failed|tests? failed|build failed)\b|测试失败|构建失败/imu;
+const SUCCESS_SUMMARY = /\b(?:pass(?:ed)?|succeeded|success(?:ful)?)\b|测试通过|执行成功/iu;
+const EXIT_CODE = /\bexit(?:ed with)? (?:code|status)\s*[:=]?\s*(\d+)\b/iu;
+
+function recordAttempt(updates, msg, text, tool, args, phase, command, filePath) {
+  const target = command || filePath || args.url || args.query || args.pattern || '';
+  const label = redactAttempt(target);
+  const name = redactAttempt(tool);
+  const excerpt = text.length > 8192 ? text.slice(0, 4096) + '\n' + text.slice(-4096) : text;
+  const log = excerpt.replace(/\b(?:0|no) tests? failed\b|^\s*(?:fail(?:ed)?|errors?)\s*[:=]?\s*0\b/gimu, '');
+  const exit = msg.exitCode ?? msg.exit_code ?? (command ? EXIT_CODE.exec(log)?.[1] : undefined);
+  const code = exit == null ? undefined : Number(exit);
+  const search = /^(?:rg|grep)(?:\.exe)?$/iu.test(name) ||
+    /^\s*(?:git\s+)?(?:rg|grep)(?:\.exe)?(?:\s|$)/iu.test(command) && !/[;&|]/u.test(command);
+  if (search && (code === 1 || (code == null && /no match(?:es)?\b|未找到匹配/iu.test(log))) &&
+      !/permission denied|no such file|invalid (?:option|regex)|拒绝访问/iu.test(log)) return false;
+
+  // A successful read or matching source line may itself contain sample errors.
+  const successFlag = msg.isError === false || msg.is_error === false;
+  const diagnostic = ((!successFlag || (command && !search)) && (DIAGNOSTIC.test(log) || FAILURE_SUMMARY.test(log))) ||
+    (phase === 'verify' && hasErrorSignal(log));
+  const failed = Boolean(msg.isError || msg.is_error || msg.error || code > 0 ||
+    (code == null && diagnostic));
+  // Hash the full target, not its display excerpt. A read must not resolve an edit.
+  const key = JSON.stringify([command ? 'command' : name, args.cwd ?? args.workdir ?? '', label]);
+  const targetKey = createHash('sha256').update(key).digest('hex').slice(0, 24);
+  if (!failed) {
+    const succeeded = code === 0 || (code == null && (successFlag || SUCCESS_SUMMARY.test(log)));
+    if (label && succeeded) {
+      updates.push({ resolveNegativeTarget: targetKey });
+    }
+    return false;
+  }
+  const lines = log.split(/\r?\n/u);
+  const detail = lines.find(line => DIAGNOSTIC.test(line)) || lines.find(line => FAILURE_SUMMARY.test(line)) || msg.error?.message ||
+    (typeof msg.error === 'string' && msg.error) || lines.find(line => line.trim()) ||
+    (code > 0 ? 'exit code ' + code : 'tool execution failed');
+  const summary = redactAttempt(detail).slice(0, 128);
+  const fingerprint = createHash('sha256').update(targetKey + '\0' + summary).digest('hex').slice(0, 24);
+  updates.push({
+    block: 'decisions_pitfalls', topicKey: 'failed-' + fingerprint,
+    text: '[FAILED] ' + [name, label].filter(Boolean).join('/').slice(0, 90) + ' -> ' + summary,
+    meta: { negativeExperience: true, resolved: false, fingerprint, targetKey },
+  });
+  return true;
 }
 
 /**
  * Deterministic incremental extractor from new delta messages (no full-history re-summarization).
  */
-export function extractIncrementalUpdates(messages = [], fromIndex = 0) {
+export function extractIncrementalUpdates(messages = [], fromIndex = 0, options = {}) {
+  const ledger = (options.policy ?? options).governance?.negative_experience_ledger === true;
   const updates = [];
   const callById = new Map();
 
@@ -330,7 +430,7 @@ export function extractIncrementalUpdates(messages = [], fromIndex = 0) {
 
     if (msg?.role === 'tool' || msg?.type === 'function_call_output') {
       const callId = msg.toolCallId ?? msg.call_id ?? msg.tool_call_id;
-      if (!callId) continue;
+      if (!callId && !ledger) continue;
       // A result can arrive in a later cycle. Only consult preceding call
       // metadata in this turn, never extract updates from old messages again.
       while (!callById.has(callId) && lookback >= 0) {
@@ -341,19 +441,20 @@ export function extractIncrementalUpdates(messages = [], fromIndex = 0) {
         }
         rememberCalls(prior);
       }
-      const call = callById.get(callId);
+      const call = callById.get(callId) ?? (ledger ? msg : undefined);
       if (!call) continue;
-      const toolName = call.name ?? call.toolName ?? '';
-      const args = callArgs(call);
+      const toolName = call.name ?? call.toolName ?? (ledger ? 'tool' : '');
+      const args = call === msg && !call.arguments && !call.input && !call.args ? msg : callArgs(call);
 
       const filePath = args.file_path ?? args.filePath ?? args.path ?? args.TargetFile;
       const command = args.command ?? args.cmd;
       const phase = callPhase(call, args);
-      const isErr = msg.isError || msg.is_error || msg.error || msg.exitCode > 0 ||
+      const isErr = ledger ? recordAttempt(updates, msg, text, toolName, args, phase, command, filePath) :
+        msg.isError || msg.is_error || msg.error || msg.exitCode > 0 ||
         /^\s*(?:Error:|\[DSH 工具执行失败\])/iu.test(text) ||
         (phase === 'verify' && msg.isError !== false && hasErrorSignal(text));
       if (typeof filePath === 'string' && filePath.trim()) {
-        const normalizedPath = filePath.trim();
+        const normalizedPath = ledger ? redactAttempt(filePath) : filePath.trim();
         const status = isErr ? 'failed' : phase === 'implement' ? 'modified' :
           phase === 'verify' ? 'verified' : phase === 'explore' ? 'read' : 'unverified';
         const label = status === 'read' || status === 'modified' ? `${status}/unverified` : status;
@@ -365,7 +466,7 @@ export function extractIncrementalUpdates(messages = [], fromIndex = 0) {
         });
       }
       if (typeof command === 'string' && phase === 'verify') {
-        const cmd = command.trim().slice(0, 140);
+        const cmd = (ledger ? redactAttempt(command) : command.trim()).slice(0, 140);
         const cmdStatus = isErr ? 'failed' : 'passed';
         updates.push({
           block: 'verification_commands',
@@ -532,6 +633,7 @@ export async function runGovernanceCycle({
   syncedState,
   policy: loadedPolicy,
   messages = [],
+  observations = messages,
   activeTokens = 0,
   contextWindow,
   boundary,
@@ -576,11 +678,12 @@ export async function runGovernanceCycle({
       state.stats.maskedBytesSaved = (state.stats.maskedBytesSaved ?? 0) + (maskedStats.bytesSaved ?? 0);
     }
 
-    const deterministicUpdates = extractIncrementalUpdates(messages, startIndex);
+    const transaction = { archive, sessionId: state.sessionId, policy, revision: (state.revision ?? 0) + 1 };
+    const deterministicUpdates = extractIncrementalUpdates(observations, startIndex, { policy });
     const allUpdates = [...deterministicUpdates, ...explicitUpdates];
 
     if (allUpdates.length) {
-      applyStructuredUpdates(state, allUpdates, { archive, sessionId: state.sessionId, policy });
+      applyStructuredUpdates(state, allUpdates, transaction);
     }
 
     let llmResult = { usedLlm: false, updates: [] };
@@ -595,7 +698,7 @@ export async function runGovernanceCycle({
         logger,
       });
       if (llmResult.updates.length) {
-        applyStructuredUpdates(state, llmResult.updates, { archive, sessionId: state.sessionId, policy });
+        applyStructuredUpdates(state, llmResult.updates, transaction);
       }
       if (llmResult.usedLlm) {
         state.stats.compactionCount = (state.stats.compactionCount ?? 0) + 1;

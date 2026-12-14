@@ -1,4 +1,5 @@
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { fileVersion } from './disk.mjs';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_POLICY_URL = new URL('./context-policy.json', import.meta.url);
@@ -23,8 +24,9 @@ export const DEFAULT_CONTEXT_POLICY = Object.freeze({
     preserve_error_outputs: true,
   },
   governance: {
-    trigger_ratio_min: 0.65,
-    trigger_ratio_max: 0.70,
+    trigger_ratio_min: 0.45,
+    trigger_ratio_max: 0.50,
+    trigger_tokens_max: 100000,
     default_context_window: 128000,
     trigger_on_task_boundary: true,
     trigger_on_topic_shift: true,
@@ -137,6 +139,7 @@ export function validateContextPolicy(raw) {
     governance: {
       trigger_ratio_min: triggerMin,
       trigger_ratio_max: triggerMax,
+      trigger_tokens_max: assertPositiveInt(govRaw.trigger_tokens_max ?? base.governance.trigger_tokens_max, 1000, 'governance.trigger_tokens_max'),
       default_context_window: assertPositiveInt(govRaw.default_context_window ?? base.governance.default_context_window, 1024, 'governance.default_context_window'),
       trigger_on_task_boundary: govRaw.trigger_on_task_boundary !== false,
       trigger_on_topic_shift: govRaw.trigger_on_topic_shift !== false,
@@ -187,21 +190,25 @@ export function loadContextPolicy({ policyPath, logger, force = false } = {}) {
   const resolvedPath = resolvePolicyPath(policyPath);
   const cached = cacheByPath.get(resolvedPath);
   try {
-    const stat = statSync(resolvedPath);
-    if (!force && cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    // Coalesce synchronous hook bursts, but recheck on the next async turn.
+    const now = performance.now();
+    if (!force && cached && now - cached.checkedAt < 25) {
       return { policy: cached.policy, fromFallback: false, error: null, path: resolvedPath };
     }
-    const rawText = readFileSync(resolvedPath, 'utf8');
-    if (!force && cached && cached.rawText === rawText) {
-      cached.mtimeMs = stat.mtimeMs;
-      cached.size = stat.size;
-      return { policy: cached.policy, fromFallback: false, error: null, path: resolvedPath };
+    const version = fileVersion(resolvedPath);
+    let entry = cached;
+    if (force || !cached || cached.version !== version) {
+      const rawText = readFileSync(resolvedPath, 'utf8');
+      const policy = !force && cached?.rawText === rawText
+        ? cached.policy : validateContextPolicy(JSON.parse(rawText));
+      entry = { version, rawText, policy };
+      cacheByPath.set(resolvedPath, entry);
     }
-    const parsed = JSON.parse(rawText);
-    const policy = validateContextPolicy(parsed);
-    cacheByPath.set(resolvedPath, { mtimeMs: stat.mtimeMs, size: stat.size, rawText, policy });
-    return { policy, fromFallback: false, error: null, path: resolvedPath };
+    entry.checkedAt = now;
+    queueMicrotask(() => { entry.checkedAt = -Infinity; });
+    return { policy: entry.policy, fromFallback: false, error: null, path: resolvedPath };
   } catch (error) {
+    if (cached) cached.checkedAt = -Infinity;
     logger?.warn?.(`dsh-context-governor: context-policy.json hot-read failed (${error.message}); failing open with fallback policy.`);
     const fallback = cached?.policy ?? DEFAULT_CONTEXT_POLICY;
     return { policy: fallback, fromFallback: true, error, path: resolvedPath };
@@ -214,22 +221,23 @@ export function clearPolicyCache(policyPath) {
 }
 
 /**
- * Execute `fn()` safely with fail-open semantics: any thrown error logs a
- * warning and returns `fallbackValue` untouched.
+ * Existing callers default to fail-open. Strict policies preserve the original error.
  */
-export function runFailOpenSync(fn, fallbackValue, logger, label = 'governor') {
+export function runFailOpenSync(fn, fallbackValue, logger, label = 'governor', policy) {
   try {
     return fn();
   } catch (error) {
+    if (policy?.fail_open === false || policy === false) throw error;
     logger?.warn?.(`dsh-context-governor: ${label} failed (${error?.message ?? error}); passing original context through (fail-open).`);
     return fallbackValue;
   }
 }
 
-export async function runFailOpenAsync(fn, fallbackValue, logger, label = 'governor') {
+export async function runFailOpenAsync(fn, fallbackValue, logger, label = 'governor', policy) {
   try {
     return await fn();
   } catch (error) {
+    if (policy?.fail_open === false || policy === false) throw error;
     logger?.warn?.(`dsh-context-governor: ${label} failed (${error?.message ?? error}); passing original context through (fail-open).`);
     return fallbackValue;
   }

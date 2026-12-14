@@ -12,6 +12,8 @@ import { resolveStatePaths } from './state.mjs';
  * governance state is exposed via standard workspace files
  * (`.dsh-context/active-brief.md` + `state.json`) and local HTTP endpoints.
  */
+const pkgCache = new Map();
+
 export function probeContextInsightCapability({ ctx, workspaceRoot, dshHome, policy } = {}) {
   const registeredSourceService = ctx?.get?.('contextInsightSources') ?? ctx?.get?.('dshContextSources');
   let installedVersion = null;
@@ -19,14 +21,12 @@ export function probeContextInsightCapability({ ctx, workspaceRoot, dshHome, pol
 
   if (dshHome) {
     const pkgPath = join(dshHome, 'profiles', 'desktop', 'node_modules', 'dsh-context', 'package.json');
-    if (existsSync(pkgPath)) {
-      try {
-        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-        installed = true;
-        installedVersion = pkg?.version ?? null;
-      } catch {
-        installed = true;
-      }
+    if (pkgCache.has(pkgPath)) {
+      ({ installed, version: installedVersion } = pkgCache.get(pkgPath));
+    } else if (existsSync(pkgPath)) {
+      installed = true;
+      try { installedVersion = JSON.parse(readFileSync(pkgPath, 'utf8'))?.version ?? null; } catch {}
+      pkgCache.set(pkgPath, { installed, version: installedVersion });
     }
   }
 

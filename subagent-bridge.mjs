@@ -63,7 +63,8 @@ export function prepareSubagentInput({
   policyPath,
   logger,
 } = {}) {
-  const cfg = policy?.subagent_bridge ?? loadContextPolicy({ policyPath, logger }).policy.subagent_bridge;
+  policy ??= loadContextPolicy({ policyPath, logger }).policy;
+  const cfg = policy.subagent_bridge ?? DEFAULT_CONTEXT_POLICY.subagent_bridge;
   const fallbackBrief = String(taskBrief ?? '').trim();
   if (!cfg?.enabled) return { prompt: fallbackBrief, strippedParentNoise: false, injectedAgentsMap: false };
 
@@ -92,7 +93,7 @@ export function prepareSubagentInput({
       injectedAgentsMap,
       contractsCount: contracts.length,
     };
-  }, { prompt: fallbackBrief, strippedParentNoise: false, injectedAgentsMap: false }, logger, 'subagent_prepare_input');
+  }, { prompt: fallbackBrief, strippedParentNoise: false, injectedAgentsMap: false }, logger, 'subagent_prepare_input', policy);
 }
 
 function inferChangedFiles(rawOutput, explicitFiles) {
@@ -136,12 +137,14 @@ export function foldSubagentResult({
   policyPath,
   logger,
 } = {}) {
-  const cfg = policy?.subagent_bridge ?? loadContextPolicy({ policyPath, logger }).policy.subagent_bridge;
+  policy ??= loadContextPolicy({ policyPath, logger }).policy;
+  const cfg = policy.subagent_bridge;
   const maxChars = cfg?.receipt_max_chars ?? DEFAULT_CONTEXT_POLICY.subagent_bridge.receipt_max_chars;
   const rawText = String(rawOutput ?? '');
 
   return runFailOpenSync(() => {
     let archiveId;
+    let archivePath;
     if (archive && sessionId && rawText.length > 0) {
       const archived = archive.archiveEntry(sessionId, {
         kind: 'subagent_output',
@@ -151,14 +154,16 @@ export function foldSubagentResult({
         content: rawText,
       });
       archiveId = archived?.id;
+      archivePath = archive.sessionLogFile?.(sessionId) ?? archive.sessionFile?.(sessionId) ?? archived?.filePath;
     }
 
     const files = inferChangedFiles(rawText, changedFiles);
     const filesText = files.length ? files.join(', ') : '无';
     const statusText = inferTestStatus(rawText, testStatus);
     const archiveTail = archiveId ? ` | 冷归档: ${archiveId}` : '';
+    const pathTail = archivePath ? ` | 落盘: ${archivePath}` : '';
 
-    const prefix = `改动文件: ${filesText} | 测试状态: ${statusText}${archiveTail} | 核心结论: `;
+    const prefix = `改动文件: ${filesText} | 测试状态: ${statusText}${archiveTail}${pathTail} | 核心结论: `;
     const prefixLen = countChars(prefix);
     const conclusionBudget = Math.max(24, maxChars - prefixLen);
     let conclusion = inferCoreConclusion(rawText);
@@ -175,6 +180,7 @@ export function foldSubagentResult({
       receipt,
       chars: countChars(receipt),
       archiveId,
+      archivePath,
       changedFiles: files,
       testStatus: statusText,
     };
@@ -182,7 +188,8 @@ export function foldSubagentResult({
     receipt: sliceChars(rawText, maxChars),
     chars: Math.min(countChars(rawText), maxChars),
     archiveId: undefined,
+    archivePath: undefined,
     changedFiles: [],
     testStatus: 'unknown',
-  }, logger, 'subagent_fold_result');
+  }, logger, 'subagent_fold_result', policy);
 }

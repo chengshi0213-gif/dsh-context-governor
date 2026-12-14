@@ -1,4 +1,7 @@
+import { posix, win32 } from 'node:path';
+import { classifyTaskPhase } from './governor.mjs';
 import { DEFAULT_CONTEXT_POLICY, loadContextPolicy, runFailOpenSync } from './policy.mjs';
+import { hasErrorSignal } from './recall.mjs';
 
 const DEFAULT_READ_ONLY_TOOLS = new Set([
   'read', 'read_file', 'grep', 'glob', 'list_files', 'list_directory', 'search_files',
@@ -7,6 +10,8 @@ const DEFAULT_READ_ONLY_TOOLS = new Set([
 ]);
 
 const DEFAULT_SHELL_LOG_TOOLS = new Set(['pwsh', 'bash', 'terminal', 'exec_command']);
+const FILE_READ_RE = /^(?:read|read_file)$/iu;
+const FILE_WRITE_RE = /^(?:(?:multi_?)?edit|write|create|patch)(?:_?file)?$|^(?:apply_patch|(?:multi_)?replace_file_content|write_to_file)$/iu;
 
 const PREVIEWABLE_RE = /^(?:read|read_file|grep|glob|list_files|list_directory|search_files)$/u;
 const ERROR_OUTPUT_RE = /^\s*(?:\[DSH 工具执行失败\]|error(?:\s+\[[^\]]+\])?:|拒绝访问|permission denied)/iu;
@@ -15,6 +20,106 @@ const SHELL_READ_LOG_RE = /\b(?:Get-Content|Select-String|Get-ChildItem|Test-Pat
 
 const RETAINED_TEXT = 3200;
 const MINIMUM_HISTORY_BYTES = 96000;
+
+const outputCache = new WeakMap();
+const argumentCache = new WeakMap();
+const sizeCache = new WeakMap();
+const projectionKeys = new WeakMap();
+const toolSets = new WeakMap();
+
+function toolSet(names, fallback) {
+  if (!names) return fallback;
+  const cached = toolSets.get(names);
+  if (cached && names.length === cached.names.length && names.every((name, i) => name === cached.names[i])) {
+    return cached.set;
+  }
+  const set = new Set(names);
+  toolSets.set(names, { names: [...names], set });
+  return set;
+}
+
+function outputInfo(row, blocks) {
+  let info = outputCache.get(row);
+  if (!blocks) {
+    if (info?.output !== row.output) info = { output: row.output };
+  } else {
+    if (!info?.parts || info.parts.length !== blocks.length ||
+        !blocks.every((block, i) => typeof block.text === 'string' && block.text === info.parts[i])) {
+      const parts = blocks.map(block => block.text ?? '');
+      info = { parts, output: parts.join('') };
+    }
+  }
+  outputCache.set(row, info);
+  info.bytes ??= Buffer.byteLength(info.output);
+  return info;
+}
+
+function excerptFor(info, limit) {
+  if (info.limit !== limit) {
+    info.excerpt = summarizeSingleLine(info.output, limit);
+    info.limit = limit;
+  }
+  return info.excerpt;
+}
+
+// Only cache plain messages with flat content blocks. Snapshot primitive values
+// so edits to a reused message or block invalidate the size without copying text.
+function flatSnapshot(row, message = false) {
+  if (!row || Object.getPrototypeOf(row) !== Object.prototype || typeof row.toJSON === 'function') return;
+  const copy = { ...row };
+  for (const key of Object.keys(copy)) {
+    const value = copy[key];
+    if (message && key === 'content' && Array.isArray(value)) {
+      if (typeof value.toJSON === 'function') return;
+      copy.content = value.map(block => flatSnapshot(block));
+      if (copy.content.includes(undefined)) return;
+    } else if (message && key === 'source' && value && typeof value === 'object') {
+      copy.source = flatSnapshot(value);
+      if (!copy.source) return;
+    } else if (value !== null && typeof value === 'object') return;
+  }
+  return copy;
+}
+
+function matchesSnapshot(row, snapshot, message = false) {
+  if (!row || Object.getPrototypeOf(row) !== Object.prototype || typeof row.toJSON === 'function') return false;
+  const keys = Object.keys(row);
+  if (keys.length !== Object.keys(snapshot).length) return false;
+  return keys.every(key => {
+    if (!Object.hasOwn(snapshot, key)) return false;
+    const value = row[key];
+    const saved = snapshot[key];
+    if (message && key === 'source' && saved && typeof saved === 'object') return matchesSnapshot(value, saved);
+    if (message && key === 'content' && Array.isArray(saved)) {
+      if (!Array.isArray(value) || value.length !== saved.length || typeof value.toJSON === 'function') return false;
+      return saved.every((block, i) => matchesSnapshot(value[i], block));
+    }
+    return value === saved;
+  });
+}
+
+export function serializedMessageLength(messages, utf8) {
+  const measure = text => utf8 ? Buffer.byteLength(text) : text.length;
+  if (typeof messages.toJSON === 'function') return measure(JSON.stringify(messages));
+  let length = 2 + Math.max(0, messages.length - 1); // brackets and commas
+  for (const message of messages) {
+    const source = projectionKeys.get(message) ?? message;
+    let cached = sizeCache.get(source);
+    if (!cached || !matchesSnapshot(message, cached.snapshot, true)) {
+      const snapshot = flatSnapshot(message, true);
+      if (!snapshot) {
+        if (typeof message?.toJSON === 'function') return measure(JSON.stringify(messages));
+        length += measure(JSON.stringify(message) ?? 'null');
+        continue;
+      }
+      const text = JSON.stringify(message);
+      cached = { snapshot, bytes: Buffer.byteLength(text), units: text.length };
+      sizeCache.set(source, cached);
+    }
+    length += utf8 ? cached.bytes : cached.units;
+  }
+  return length;
+}
 
 function countChars(text) {
   let count = 0;
@@ -49,7 +154,7 @@ export function limitToolResults(input, maxBytes) {
   let count = 0;
   let omitted = 0;
   const limited = input.map(row => {
-    if (row?.type !== 'function_call_output' || typeof row.output !== 'string' || Buffer.byteLength(row.output) <= maxBytes) return row;
+    if (row?.type !== 'function_call_output' || typeof row.output !== 'string' || outputInfo(row).bytes <= maxBytes) return row;
     const budget = maxBytes - 96;
     if (budget <= 0) return row;
     const head = edgeByBytes(row.output, Math.floor(budget * 0.6));
@@ -65,10 +170,16 @@ export function limitToolResults(input, maxBytes) {
 }
 
 function parseCallArgs(call) {
-  if (!call?.arguments) return undefined;
+  const raw = call?.arguments ?? call?.input ?? call?.args;
+  if (!raw) return undefined;
+  if (typeof raw === 'object') return raw;
+  const cached = argumentCache.get(call);
+  if (cached && cached.raw === raw) return cached.args;
   try {
-    const parsed = JSON.parse(call.arguments);
-    return parsed && typeof parsed === 'object' ? parsed : undefined;
+    const parsed = JSON.parse(raw);
+    const args = parsed && typeof parsed === 'object' ? parsed : undefined;
+    if (typeof raw === 'string') argumentCache.set(call, { raw, args });
+    return args;
   } catch {
     return undefined;
   }
@@ -77,24 +188,22 @@ function parseCallArgs(call) {
 function extractCallTarget(call) {
   const args = parseCallArgs(call);
   if (!args) return '';
-  const val = args.file_path ?? args.path ?? args.TargetFile ?? args.url ?? args.query ?? args.pattern ?? args.command ?? args.SearchDirectory;
+  const val = fileArgument(args) ?? args.url ?? args.query ?? args.pattern ?? args.command ?? args.cmd ?? args.SearchDirectory;
   if (typeof val === 'string' && val.trim()) {
     return val.replace(/\s+/gu, ' ').trim().slice(0, 80);
   }
   return '';
 }
 
-function isFoldableToolCall(call, policyObs) {
+function isFoldableToolCall(call, configuredFoldable, shellTools, phase) {
   const toolName = call?.name ?? '';
-  if (!toolName) return false;
-  const configuredFoldable = policyObs?.foldable_tools ? new Set(policyObs.foldable_tools) : DEFAULT_READ_ONLY_TOOLS;
-  const shellTools = policyObs?.shell_log_tools ? new Set(policyObs.shell_log_tools) : DEFAULT_SHELL_LOG_TOOLS;
+  if (!toolName || FILE_WRITE_RE.test(toolName)) return false;
+  if (phase === 'verify' && classifyTaskPhase([call]) === 'verify') return false;
 
   if (shellTools.has(toolName)) {
     const args = parseCallArgs(call);
-    const cmd = typeof args?.command === 'string' ? args.command.trim() : '';
-    if (!cmd) return false;
-    if (SHELL_WRITE_RE.test(cmd)) return false;
+    const cmd = args?.command ?? args?.cmd;
+    if (typeof cmd !== 'string' || SHELL_WRITE_RE.test(cmd)) return false;
     return SHELL_READ_LOG_RE.test(cmd);
   }
   return configuredFoldable.has(toolName) || DEFAULT_READ_ONLY_TOOLS.has(toolName);
@@ -115,105 +224,145 @@ function isAlreadyFolded(text) {
   return /^\[Folded\s+/u.test(text) || /^\[Observation Masked:/u.test(text);
 }
 
-/**
- * Keep the most recent `keepRecentRounds` rounds intact and deterministically
- * mask older large read-only tool outputs (files, webpages, read-only logs)
- * on the active input layer while keeping the prefix append-stable for KV-Cache.
- * Raw disk logs stay untouched, and optional `onMasked` indexes originals into
- * the cold archive.
- */
-export function foldOlderReadOnlyToolOutputs(input, options = {}) {
-  const loaded = options.policy
-    ? { policy: options.policy }
-    : loadContextPolicy({ policyPath: options.policyPath, logger: options.logger });
-  const obs = loaded.policy?.observation_masking ?? DEFAULT_CONTEXT_POLICY.observation_masking;
+function fileKey(path) {
+  if (typeof path !== 'string' || !path.trim()) return;
+  // Use the original path, not the abbreviated display target.
+  if (process.platform === 'win32' || /^[a-z]:[\\/]/iu.test(path)) return win32.normalize(path).toLowerCase();
+  return posix.normalize(path.replaceAll('\\', '/'));
+}
 
-  if (!loaded.policy?.enabled || !obs.enabled) {
-    return { input, removedBytes: 0, foldedCount: 0, maskedItems: [] };
+function fileArgument(args) {
+  return args?.file_path ?? args?.filePath ?? args?.path ?? args?.TargetFile;
+}
+
+function failedResult(row) {
+  return row.isError || row.is_error || row.error || row.exitCode > 0 || row.exit_code > 0;
+}
+
+function recordWrite(writes, call, row, index) {
+  // A queued or failed write cannot invalidate an existing snapshot.
+  if (failedResult(row)) return;
+  const output = Array.isArray(row.content) ? row.content.map(part => part?.text ?? '').join('') : row.output ?? row.content;
+  if (ERROR_OUTPUT_RE.test(output) || /^\s*(?:(?:fatal|failed|failure|exception)\b|错误|失败|写入失败|编辑失败)/iu.test(output)) return;
+  const args = parseCallArgs(call);
+  const key = fileKey(fileArgument(args));
+  if (key) writes.set(key, index);
+  if (call.name === 'apply_patch') {
+    const patch = args?.patch ?? args?.input ?? call.arguments ?? call.input;
+    if (typeof patch === 'string') {
+      for (const match of patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gmu)) {
+        const path = fileKey(match[1]);
+        if (path) writes.set(path, index);
+      }
+    }
+  }
+}
+
+function collectObservations(rows, session, keep) {
+  const users = [], outputs = [];
+  const calls = new Map(), writes = new Map();
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row?.role === 'user' && (!session || !row.source || row.source.kind === 'user')) users.push(i);
+    if (session) {
+      if (row?.role === 'assistant' && Array.isArray(row.content)) {
+        for (const block of row.content) {
+          if (block?.type === 'tool-call' && block.id) calls.set(block.id, block);
+        }
+      }
+      if (row?.role !== 'tool') continue;
+    } else {
+      if (row?.type === 'function_call' && row.call_id) calls.set(row.call_id, row);
+      if (row?.type !== 'function_call_output') continue;
+    }
+    const callId = session ? row.toolCallId : row.call_id;
+    const call = calls.get(callId);
+    outputs.push({ index: i, callId, call });
+    if (call && FILE_WRITE_RE.test(call.name)) recordWrite(writes, call, row, i);
   }
 
-  return runFailOpenSync(() => {
-    if (!Array.isArray(input) || !input.length) {
-      return { input, removedBytes: 0, foldedCount: 0, maskedItems: [] };
-    }
+  // Function-call streams may not have a user message per round. Retain
+  // the original conservative boundary when both signals are available.
+  const userBoundary = users.length > keep ? users[users.length - keep] : 0;
+  const toolBoundary = !session && outputs.length > keep ? outputs[outputs.length - keep]?.index : 0;
+  const boundary = keep === 0 ? rows.length : userBoundary && toolBoundary
+    ? Math.min(userBoundary, toolBoundary)
+    : userBoundary || toolBoundary;
+  return { outputs, writes, boundary };
+}
 
-    const keepRecentRounds = options.keepRecentRounds ?? obs.keep_recent_rounds ?? 3;
+function foldObservations(rows, options, key) {
+  const session = key === 'messages';
+  const policy = options.policy ?? loadContextPolicy({ policyPath: options.policyPath, logger: options.logger }).policy;
+  const obs = policy?.observation_masking ?? DEFAULT_CONTEXT_POLICY.observation_masking;
+  const unchanged = { [key]: rows, removedBytes: 0, foldedCount: 0, maskedItems: [] };
+  if (!policy?.enabled || !obs.enabled || !Array.isArray(rows) || !rows.length) return unchanged;
+
+  return runFailOpenSync(() => {
+    const keep = options.keepRecentRounds ?? obs.keep_recent_rounds ?? 3;
+    const { outputs, writes, boundary } = collectObservations(rows, session, keep);
+    if (!boundary && !writes.size) return unchanged;
+
     const minBytes = options.minBytes ?? obs.min_bytes ?? 1200;
     const excerptChars = options.summaryExcerptChars ?? obs.summary_excerpt_chars ?? 120;
     const preserveErrors = options.preserveErrors ?? obs.preserve_error_outputs ?? true;
-
-    const userIndices = [];
-    const toolOutputIndices = [];
-    const callById = new Map();
-    for (let i = 0; i < input.length; i++) {
-      const row = input[i];
-      if (row?.role === 'user') userIndices.push(i);
-      if (row?.type === 'function_call' && row.call_id) callById.set(row.call_id, row);
-      if (row?.type === 'function_call_output') toolOutputIndices.push(i);
-    }
-
-    const userBoundary = userIndices.length > keepRecentRounds
-      ? userIndices[userIndices.length - keepRecentRounds]
-      : 0;
-    const toolBoundary = toolOutputIndices.length > keepRecentRounds
-      ? toolOutputIndices[toolOutputIndices.length - keepRecentRounds]
-      : 0;
-    const boundary = userBoundary > 0 && toolBoundary > 0
-      ? Math.min(userBoundary, toolBoundary)
-      : Math.max(userBoundary, toolBoundary);
-
-    if (boundary <= 0) {
-      return { input, removedBytes: 0, foldedCount: 0, maskedItems: [] };
-    }
-
-    let removedBytes = 0;
-    let foldedCount = 0;
+    const foldable = toolSet(obs.foldable_tools, DEFAULT_READ_ONLY_TOOLS);
+    const shells = toolSet(obs.shell_log_tools, DEFAULT_SHELL_LOG_TOOLS);
+    const phase = options.taskPhase ?? classifyTaskPhase(rows);
     const maskedItems = [];
+    let next, removedBytes = 0;
 
-    const next = input.map((row, index) => {
-      if (index >= boundary || row?.type !== 'function_call_output' || typeof row.output !== 'string') return row;
-      if (isAlreadyFolded(row.output)) return row;
-      const call = callById.get(row.call_id);
-      const toolName = call?.name ?? '';
-      if (!isFoldableToolCall(call, obs)) return row;
-      if (preserveErrors && ERROR_OUTPUT_RE.test(row.output)) return row;
-
-      const bytes = Buffer.byteLength(row.output, 'utf8');
-      if (bytes < minBytes) return row;
-
-      const chars = countChars(row.output);
-      const target = extractCallTarget(call);
-      const excerpt = summarizeSingleLine(row.output, excerptChars);
-
-      let recallId;
-      if (typeof options.onMasked === 'function') {
-        const archived = options.onMasked({
-          callId: row.call_id,
-          toolName,
-          target,
-          chars,
-          bytes,
-          excerpt,
-          output: row.output,
-        });
-        if (typeof archived === 'string' && archived) recallId = archived;
+    for (const { index, callId, call } of outputs) {
+      if (!call) continue;
+      const toolName = call.name;
+      if (index >= boundary) {
+        if (!writes.size || !FILE_READ_RE.test(toolName)) continue;
+        const lastWrite = writes.get(fileKey(fileArgument(parseCallArgs(call))));
+        if (lastWrite === undefined || lastWrite <= index) continue;
       }
+      if (!isFoldableToolCall(call, foldable, shells, phase)) continue;
+      const row = rows[index];
+      if ((preserveErrors || phase === 'debug') && failedResult(row)) continue;
+      if (session ? !Array.isArray(row.content) || row.content.some(b => b?.type !== 'text')
+          : typeof row.output !== 'string') continue;
+      const info = outputInfo(row, session ? row.content : undefined);
+      const { output, bytes } = info;
+      if (bytes < minBytes || !output || isAlreadyFolded(output)) continue;
+      if ((preserveErrors || phase === 'debug') && ERROR_OUTPUT_RE.test(output)) continue;
+      if (phase === 'debug' && (info.hasError ??= hasErrorSignal(output))) continue;
 
+      const chars = info.chars ??= countChars(output);
+      const target = extractCallTarget(call);
+      const excerpt = excerptFor(info, excerptChars);
+      const item = { callId, toolName, target, chars, bytes, excerpt, output };
+      const archived = session && typeof options.onMaskedMessage === 'function'
+        ? options.onMaskedMessage(item, row)
+        : typeof options.onMasked === 'function' ? options.onMasked(item) : undefined;
+      const recallId = typeof archived === 'string' && archived ? archived : undefined;
       const recallTag = recallId ? `, recall=${recallId}` : '';
       const summary = `[Folded ${toolName}${target ? `(${target})` : ''}, ${chars} chars, ${bytes} bytes${recallTag}: ${excerpt}]`;
-      const summaryBytes = Buffer.byteLength(summary, 'utf8');
-      if (summaryBytes >= bytes) return row;
+      const summaryBytes = Buffer.byteLength(summary);
+      if (summaryBytes >= bytes) continue;
 
       removedBytes += bytes - summaryBytes;
-      foldedCount++;
-      maskedItems.push({ callId: row.call_id, toolName, target, chars, bytes, recallId, summary });
-      return { ...row, output: summary };
-    });
+      maskedItems.push({ callId, toolName, target, chars, bytes, recallId, summary });
+      next ??= rows.slice();
+      next[index] = session ? { ...row, content: [{ type: 'text', text: summary }] } : { ...row, output: summary };
+      // Retaining a projection must not keep the original long output alive.
+      projectionKeys.set(next[index], info.projectionKey ??= {});
+    }
+    return next ? { [key]: next, removedBytes, foldedCount: maskedItems.length, maskedItems } : unchanged;
+  }, unchanged, options.logger, session ? 'mask_session_messages' : 'observation_masking', policy);
+}
 
-    return foldedCount
-      ? { input: next, removedBytes, foldedCount, maskedItems }
-      : { input, removedBytes: 0, foldedCount: 0, maskedItems: [] };
-  }, { input, removedBytes: 0, foldedCount: 0, maskedItems: [] }, options.logger, 'observation_masking');
+/** Mask older read-only outputs, or stale snapshots superseded by a successful edit. */
+export function foldOlderReadOnlyToolOutputs(input, options = {}) {
+  return foldObservations(input, options, 'input');
+}
+
+/** DSH session projection. Leave original messages, media and write results untouched. */
+export function maskSessionMessages(messages, options = {}) {
+  return foldObservations(messages, options, 'messages');
 }
 
 /**
@@ -232,7 +381,7 @@ export function compactReadOnlyHistory(input, options = {}) {
       typeof row.output === 'string' && row.output.length > RETAINED_TEXT &&
       !ERROR_OUTPUT_RE.test(row.output));
     const older = eligible.slice(0, -3);
-    if (older.reduce((sum, row) => sum + Buffer.byteLength(row.output), 0) < MINIMUM_HISTORY_BYTES) {
+    if (older.reduce((sum, row) => sum + outputInfo(row).bytes, 0) < MINIMUM_HISTORY_BYTES) {
       return { input, removedBytes: 0 };
     }
     const replacements = new Map(older.map(row => [row, row.output.slice(0, 1920) +
@@ -242,103 +391,9 @@ export function compactReadOnlyHistory(input, options = {}) {
     const compacted = input.map(row => {
       if (!replacements.has(row)) return row;
       const output = replacements.get(row);
-      removedBytes += Buffer.byteLength(row.output) - Buffer.byteLength(output);
+      removedBytes += outputInfo(row).bytes - Buffer.byteLength(output);
       return { ...row, output };
     });
     return { input: compacted, removedBytes };
-  }, { input, removedBytes: 0 }, options.logger, 'compact_readonly_history');
-}
-
-/**
- * Also support DSH session derived messages (`{ role: 'assistant', content: [{ type: 'tool-call' }] }`
- * and `{ role: 'tool', toolCallId, isError, content: [{ type: 'text' }] }`) in pre-step hooks
- * without mutating disk session logs.
- */
-export function maskSessionMessages(messages, options = {}) {
-  const loaded = options.policy
-    ? { policy: options.policy }
-    : loadContextPolicy({ policyPath: options.policyPath, logger: options.logger });
-  const obs = loaded.policy?.observation_masking ?? DEFAULT_CONTEXT_POLICY.observation_masking;
-  if (!loaded.policy?.enabled || !obs.enabled) {
-    return { messages, removedBytes: 0, foldedCount: 0, maskedItems: [] };
-  }
-
-  return runFailOpenSync(() => {
-    if (!Array.isArray(messages) || !messages.length) {
-      return { messages, removedBytes: 0, foldedCount: 0, maskedItems: [] };
-    }
-    const keepRecentRounds = options.keepRecentRounds ?? obs.keep_recent_rounds ?? 3;
-    const minBytes = options.minBytes ?? obs.min_bytes ?? 1200;
-    const excerptChars = options.summaryExcerptChars ?? obs.summary_excerpt_chars ?? 120;
-    const preserveErrors = options.preserveErrors ?? obs.preserve_error_outputs ?? true;
-
-    const userIndices = [];
-    const callById = new Map();
-
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      if (msg?.role === 'user' && (!msg.source || msg.source.kind === 'user')) userIndices.push(i);
-      if (msg?.role === 'assistant' && Array.isArray(msg.content)) {
-        for (const block of msg.content) {
-          if (block?.type === 'tool-call' && block.id) callById.set(block.id, block);
-        }
-      }
-    }
-
-    const boundary = userIndices.length > keepRecentRounds
-      ? userIndices[userIndices.length - keepRecentRounds]
-      : 0;
-    if (boundary <= 0) return { messages, removedBytes: 0, foldedCount: 0, maskedItems: [] };
-
-    let removedBytes = 0;
-    let foldedCount = 0;
-    const maskedItems = [];
-
-    const next = messages.map((msg, index) => {
-      if (index >= boundary || msg?.role !== 'tool' || !Array.isArray(msg.content)) return msg;
-      if (preserveErrors && msg.isError) return msg;
-      if (msg.content.some(b => b?.type !== 'text')) return msg;
-      const output = msg.content.map(b => b.text ?? '').join('');
-      if (!output || isAlreadyFolded(output)) return msg;
-      if (preserveErrors && ERROR_OUTPUT_RE.test(output)) return msg;
-
-      const call = callById.get(msg.toolCallId);
-      if (!isFoldableToolCall(call, obs)) return msg;
-
-      const bytes = Buffer.byteLength(output, 'utf8');
-      if (bytes < minBytes) return msg;
-
-      const chars = countChars(output);
-      const target = extractCallTarget(call);
-      const excerpt = summarizeSingleLine(output, excerptChars);
-
-      let recallId;
-      if (typeof options.onMasked === 'function') {
-        const archived = options.onMasked({
-          callId: msg.toolCallId,
-          toolName: call.name,
-          target,
-          chars,
-          bytes,
-          excerpt,
-          output,
-        });
-        if (typeof archived === 'string' && archived) recallId = archived;
-      }
-
-      const recallTag = recallId ? `, recall=${recallId}` : '';
-      const summary = `[Folded ${call.name}${target ? `(${target})` : ''}, ${chars} chars, ${bytes} bytes${recallTag}: ${excerpt}]`;
-      const summaryBytes = Buffer.byteLength(summary, 'utf8');
-      if (summaryBytes >= bytes) return msg;
-
-      removedBytes += bytes - summaryBytes;
-      foldedCount++;
-      maskedItems.push({ callId: msg.toolCallId, toolName: call.name, target, chars, bytes, recallId, summary });
-      return { ...msg, content: [{ type: 'text', text: summary }] };
-    });
-
-    return foldedCount
-      ? { messages: next, removedBytes, foldedCount, maskedItems }
-      : { messages, removedBytes: 0, foldedCount: 0, maskedItems: [] };
-  }, { messages, removedBytes: 0, foldedCount: 0, maskedItems: [] }, options.logger, 'mask_session_messages');
+  }, { input, removedBytes: 0 }, options.logger, 'compact_readonly_history', options.policy);
 }

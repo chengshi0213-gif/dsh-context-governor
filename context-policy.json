@@ -39,8 +39,9 @@
     "preserve_error_outputs": true
   },
   "governance": {
-    "trigger_ratio_min": 0.65,
-    "trigger_ratio_max": 0.70,
+    "trigger_ratio_min": 0.45,
+    "trigger_ratio_max": 0.50,
+    "trigger_tokens_max": 100000,
     "default_context_window": 128000,
     "trigger_on_task_boundary": true,
     "trigger_on_topic_shift": true,

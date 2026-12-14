@@ -121,16 +121,20 @@ test('1. 3 轮外 Observation Masking：保留最近 3 轮完整输出，折叠�
   });
 });
 
-test('2. 65%–70% 水位与任务边界治理：路由至低耗旁路（不回落原生 Codex）并增量维护 5 块结构', async () => {
+test('2. 45%–50% 水位、100K 上限与任务边界治理：路由至低耗旁路（不回落原生 Codex）并增量维护 5 块结构', async () => {
   await withTempDir('cg-gov-', async dir => {
     const archive = new ColdArchive(join(dir, 'cold'));
-    const triggerAt66 = evaluateGovernanceTrigger({ activeTokens: 66000, contextWindow: 100000 });
-    assert.equal(triggerAt66.shouldTrigger, true);
-    assert.equal(triggerAt66.reason, 'watermark_soft');
+    const triggerAt46 = evaluateGovernanceTrigger({ activeTokens: 46000, contextWindow: 100000 });
+    assert.equal(triggerAt46.shouldTrigger, true);
+    assert.equal(triggerAt46.reason, 'watermark_soft');
 
-    const triggerAt72 = evaluateGovernanceTrigger({ activeTokens: 72000, contextWindow: 100000 });
-    assert.equal(triggerAt72.shouldTrigger, true);
-    assert.equal(triggerAt72.reason, 'watermark_hard');
+    const triggerAt52 = evaluateGovernanceTrigger({ activeTokens: 52000, contextWindow: 100000 });
+    assert.equal(triggerAt52.shouldTrigger, true);
+    assert.equal(triggerAt52.reason, 'watermark_hard');
+
+    const triggerAt100K = evaluateGovernanceTrigger({ activeTokens: 105000, contextWindow: 272000 });
+    assert.equal(triggerAt100K.shouldTrigger, true);
+    assert.equal(triggerAt100K.reason, 'watermark_hard');
 
     const bypassModel = 'fixture/compact-model';
     const policyPath = join(dir, 'context-policy.json');
@@ -233,6 +237,34 @@ test('3. 冲突主动废止（Supersede）与 context_recall 冷检索', async (
   });
 });
 
+test('context_recall 的查询、分页和缺失条目都符合宿主 JSON 契约', async () => {
+  await withTempDir('cg-recall-json-', async dir => {
+    const archive = new ColdArchive(join(dir, 'cold'));
+    const saved = archive.archiveEntry('sess-recall', {
+      kind: 'tool_output', title: '副业调研', content: '先核对收入和支出，再估算每月利润。',
+    });
+    const tool = createContextRecallTool({ archive, getSessionId: () => 'sess-recall' });
+    for (const args of [{}, { query: '副业' }, { entryId: saved.id, limit: 4 }]) {
+      const value = await tool.execute(args);
+      assert.equal(value.found, true);
+      assert.equal(Object.hasOwn(value.hits[0], 'supersededBy'), false);
+      assert.deepEqual(value, JSON.parse(JSON.stringify(value)));
+    }
+    const missing = await tool.execute({ entryId: 'rec_missing' });
+    assert.deepEqual(Object.keys(missing).sort(), ['found', 'hits', 'note']);
+    assert.equal(missing.found, false);
+    assert.match(missing.note, /rec_missing/u);
+  });
+});
+
+test('context_recall 清理嵌套的非 JSON 元数据', async () => {
+  const archive = { search: () => ({ found: true, hits: [{
+    title: '副业调研', metadata: { missing: undefined, score: NaN, duration: Infinity, count: 3n, offset: -0 },
+  }] }) };
+  const value = await createContextRecallTool({ archive }).execute();
+  assert.deepEqual(value, { found: true, hits: [{ title: '副业调研', metadata: { offset: 0 } }] });
+});
+
 test('4. 多子智能体上下游信息分发：仅注 AGENTS.md 与冻结契约，回执自动收口 <=400 字并归档原文', async () => {
   await withTempDir('cg-sub-', async dir => {
     const archive = new ColdArchive(join(dir, 'cold'));
@@ -271,8 +303,10 @@ test('4. 多子智能体上下游信息分发：仅注 AGENTS.md 与冻结契约
     assert.ok(Array.from(folded.receipt).length <= 400, `receipt chars ${folded.chars} > 400`);
     assert.match(folded.receipt, /改动文件:/u);
     assert.match(folded.receipt, /测试状态:/u);
+    assert.match(folded.receipt, /落盘:/u);
     assert.match(folded.receipt, /核心结论:/u);
     assert.ok(folded.archiveId);
+    assert.ok(folded.archivePath);
 
     const recalled = archive.search('sess-sub', { entryId: folded.archiveId });
     assert.equal(recalled.found, true);

@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileVersion, writeFileAtomic } from './disk.mjs';
 import { DEFAULT_CONTEXT_POLICY, loadContextPolicy, runFailOpenSync } from './policy.mjs';
 
 export const BLOCK_KEYS = Object.freeze([
@@ -27,13 +28,20 @@ const BLOCK_PRUNE_PRIORITY = [
   'goals_constraints',
 ];
 
-const lastWrittenHashes = new Map();
+const diskSnapshots = new WeakMap();
+const lastBriefHashes = new Map();
+const primarySessions = new Map();
 
-function writeFileAtomic(filePath, content) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-  writeFileSync(tempPath, content, 'utf8');
-  renameSync(tempPath, filePath);
+export function createStateDraft(state) {
+  const draft = structuredClone(state);
+  const last = diskSnapshots.get(state);
+  if (last) diskSnapshots.set(draft, { ...last });
+  return draft;
+}
+
+export function needsStatePersistence(state) {
+  const snapshot = diskSnapshots.get(state);
+  return !snapshot?.json || !snapshot.brief || snapshot.dirty || snapshot.revision !== state.revision;
 }
 
 function sha256(text) {
@@ -79,13 +87,15 @@ export function computeClarity(activeTokens = 0, contextWindow = 128000, govPoli
   const occupancyRatio = Number((safeTokens / safeWindow).toFixed(4));
   const clarityScore = Number(Math.max(0, 1 - occupancyRatio).toFixed(4));
   const clarityPercent = Number((clarityScore * 100).toFixed(1));
-  const minRatio = govPolicy.trigger_ratio_min ?? 0.65;
-  const maxRatio = govPolicy.trigger_ratio_max ?? 0.70;
-  const level = occupancyRatio >= maxRatio
+  const minRatio = govPolicy.trigger_ratio_min ?? 0.45;
+  const maxRatio = govPolicy.trigger_ratio_max ?? 0.50;
+  const maxTokens = govPolicy.trigger_tokens_max ?? 100000;
+  const overHard = safeTokens >= maxTokens || occupancyRatio >= maxRatio;
+  const level = overHard
     ? 'critical'
     : occupancyRatio >= minRatio
       ? 'compact_recommended'
-      : occupancyRatio >= 0.5
+      : occupancyRatio >= 0.35
         ? 'watch'
         : 'healthy';
   return {
@@ -97,13 +107,33 @@ export function computeClarity(activeTokens = 0, contextWindow = 128000, govPoli
     level,
     watermarkMin: minRatio,
     watermarkMax: maxRatio,
-    compactionRecommended: occupancyRatio >= minRatio,
+    triggerTokensMax: maxTokens,
+    compactionRecommended: overHard || occupancyRatio >= minRatio,
   };
 }
 
-export function resolveStatePaths(workspaceRoot, stateConfig = DEFAULT_CONTEXT_POLICY.state_exposure) {
+export function resolveStatePaths(workspaceRoot, stateConfig = DEFAULT_CONTEXT_POLICY.state_exposure, sessionId) {
   const root = workspaceRoot || process.cwd();
-  const dir = join(root, stateConfig.state_dir_name || '.dsh-context');
+  let dir = join(root, stateConfig.state_dir_name || '.dsh-context');
+  // Preserve the original editable files for their owner. Reserve the path before
+  // any async compaction so simultaneous sessions cannot both claim it.
+  if (sessionId != null) {
+    const id = String(sessionId);
+    const file = stateConfig.state_file || 'state.json';
+    const primary = resolve(dir, file);
+    const key = process.platform === 'win32' ? primary.toLowerCase() : primary;
+    if (!primarySessions.has(key)) {
+      let owner;
+      try {
+        owner = JSON.parse(readFileSync(primary, 'utf8'))?.sessionId;
+      } catch (error) {
+        if (error.code !== 'ENOENT') owner = null;
+        else if (existsSync(join(dir, 'sessions', sha256(id).slice(0, 24), file))) owner = null;
+      }
+      primarySessions.set(key, owner === undefined ? id : owner);
+    }
+    if (primarySessions.get(key) !== id) dir = join(dir, 'sessions', sha256(id).slice(0, 24));
+  }
   return {
     dir,
     stateJsonPath: join(dir, stateConfig.state_file || 'state.json'),
@@ -364,31 +394,39 @@ function parseBriefDirectives(markdown) {
  * Sync human edits from `.dsh-context/state.json` or `.dsh-context/active-brief.md`
  * so manual pin/drop/restore or text overrides take effect on the very next turn.
  */
-export function syncStateFromDisk(currentState, workspaceRoot, { archive, sessionId, policy, logger } = {}) {
+export function syncStateFromDisk(currentState, workspaceRoot, { archive, sessionId, policy, logger, deferPersist = false } = {}) {
   const cfg = policy?.state_exposure ?? loadContextPolicy({ logger }).policy.state_exposure;
-  const paths = resolveStatePaths(workspaceRoot, cfg);
+  const paths = resolveStatePaths(workspaceRoot, cfg, sessionId ?? currentState?.sessionId);
 
   return runFailOpenSync(() => {
-    let state = currentState ? structuredClone(currentState) : null;
+    const json = fileVersion(paths.stateJsonPath);
+    const brief = fileVersion(paths.activeBriefPath);
+    const last = diskSnapshots.get(currentState);
+    const samePaths = last && last.jsonPath === paths.stateJsonPath && last.briefPath === paths.activeBriefPath;
+    const sameSession = !sessionId || currentState?.sessionId === String(sessionId);
+    const unchanged = sameSession && samePaths && last.json === json && last.brief === brief;
+    let state = sameSession && (!last || samePaths) ? currentState : null;
+    if (state && !unchanged) state = structuredClone(state);
     let changed = false;
+    let jsonHash = samePaths ? last.jsonHash : undefined;
+    let briefHash = samePaths ? last.briefHash : undefined;
+    let briefText = samePaths && brief ? last.briefText : undefined;
 
-    if (existsSync(paths.stateJsonPath)) {
+    if (json && (!state || !samePaths || last.json !== json)) {
       const rawJson = readFileSync(paths.stateJsonPath, 'utf8');
-      const diskHash = sha256(rawJson);
-      const writtenHash = lastWrittenHashes.get(paths.stateJsonPath);
-      if (!state || (writtenHash && diskHash !== writtenHash)) {
-        const parsed = JSON.parse(rawJson);
-        if (parsed && typeof parsed === 'object' && parsed.blocks &&
-            (!sessionId || parsed.sessionId === String(sessionId))) {
-          state = parsed;
-          changed = true;
-        }
+      jsonHash = sha256(rawJson);
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object' && parsed.blocks &&
+          (!sessionId || parsed.sessionId === String(sessionId))) {
+        state = parsed;
+        changed = true;
       }
     }
 
     state ??= createEmptyState(sessionId || 'default', policy?.governance?.default_context_window ?? 128000);
 
     // Apply explicit manualOverrides arrays from state.json if edited manually.
+    // A new update can reintroduce a previously dropped id even without a file edit.
     const overrides = state.manualOverrides ?? {};
     if (Array.isArray(overrides.droppedIds)) {
       for (const id of [...overrides.droppedIds]) {
@@ -418,11 +456,13 @@ export function syncStateFromDisk(currentState, workspaceRoot, { archive, sessio
       }
     }
 
-    if (existsSync(paths.activeBriefPath)) {
+    if (brief && (!samePaths || last.brief !== brief)) {
       const rawMd = readFileSync(paths.activeBriefPath, 'utf8');
-      const mdHash = sha256(rawMd);
-      const writtenMdHash = lastWrittenHashes.get(paths.activeBriefPath);
-      if (writtenMdHash && mdHash !== writtenMdHash) {
+      briefText = rawMd;
+      const writtenMdHash = lastBriefHashes.get(paths.activeBriefPath) ?? briefHash;
+      briefHash = sha256(rawMd);
+      const briefSession = /^- 会话 ID: `([^`]+)`/mu.exec(rawMd)?.[1];
+      if ((!briefSession || briefSession === state.sessionId) && writtenMdHash && briefHash !== writtenMdHash) {
         const { actions, editedTexts } = parseBriefDirectives(rawMd);
         for (const [id, text] of editedTexts) {
           const found = findItemInState(state, id);
@@ -451,29 +491,70 @@ export function syncStateFromDisk(currentState, workspaceRoot, { archive, sessio
       }
     }
 
-    if (changed) {
+    if (unchanged && !changed) return { state, changed, paths };
+    diskSnapshots.set(state, {
+      jsonPath: paths.stateJsonPath, briefPath: paths.activeBriefPath,
+      json, brief, jsonHash, briefHash, briefText, revision: last?.revision, dirty: changed || !!last?.dirty,
+    });
+    if (changed && !deferPersist) {
       persistStateToDisk(state, workspaceRoot, { policy, logger });
     }
     return { state, changed, paths };
-  }, { state: currentState ?? createEmptyState(sessionId), changed: false, paths }, logger, 'state_sync_from_disk');
+  }, {
+    state: currentState && (!sessionId || currentState.sessionId === String(sessionId))
+      ? currentState : createEmptyState(sessionId),
+    changed: false, paths,
+  }, logger, 'state_sync_from_disk', policy);
 }
 
 export function persistStateToDisk(state, workspaceRoot, { policy, logger } = {}) {
   const cfg = policy?.state_exposure ?? loadContextPolicy({ logger }).policy.state_exposure;
-  const paths = resolveStatePaths(workspaceRoot, cfg);
+  const paths = resolveStatePaths(workspaceRoot, cfg, state.sessionId);
   return runFailOpenSync(() => {
+    const last = diskSnapshots.get(state);
+    if (last) last.dirty = true;
     const jsonText = JSON.stringify(state, null, 2) + '\n';
     const mdText = renderActiveBriefMarkdown(state);
-    writeFileAtomic(paths.stateJsonPath, jsonText);
-    writeFileAtomic(paths.activeBriefPath, mdText);
-    lastWrittenHashes.set(paths.stateJsonPath, sha256(jsonText));
-    lastWrittenHashes.set(paths.activeBriefPath, sha256(mdText));
+    const jsonHash = sha256(jsonText);
+    const briefHash = sha256(mdText);
+    function save(path, text, hash, oldPath, oldHash, version) {
+      if (version && path === oldPath && hash === oldHash && fileVersion(path) === version) return version;
+      return writeFileAtomic(path, text);
+    }
+    // Commit the authoritative cursor only after the editable brief succeeded.
+    const brief = save(paths.activeBriefPath, mdText, briefHash, last?.briefPath, last?.briefHash, last?.brief);
+    lastBriefHashes.set(paths.activeBriefPath, briefHash);
+    let json;
+    try {
+      json = save(paths.stateJsonPath, jsonText, jsonHash, last?.jsonPath, last?.jsonHash, last?.json);
+    } catch (error) {
+      // Undo only our own projection. A user may have edited it after the rename.
+      try {
+        if (last?.briefPath === paths.activeBriefPath && last.brief !== brief &&
+            brief && fileVersion(paths.activeBriefPath) === brief) {
+          if (last.briefText !== undefined) {
+            writeFileAtomic(paths.activeBriefPath, last.briefText);
+            lastBriefHashes.set(paths.activeBriefPath, last.briefHash);
+          } else if (!last.brief) {
+            unlinkSync(paths.activeBriefPath);
+            lastBriefHashes.delete(paths.activeBriefPath);
+          }
+        }
+      } catch (rollbackError) {
+        logger?.warn?.(`dsh-context-governor: brief rollback failed (${rollbackError.code}).`);
+      }
+      throw error;
+    }
+    diskSnapshots.set(state, {
+      jsonPath: paths.stateJsonPath, briefPath: paths.activeBriefPath,
+      json, brief, jsonHash, briefHash, briefText: mdText, revision: state.revision, dirty: false,
+    });
     return { ok: true, paths };
-  }, { ok: false, paths }, logger, 'state_persist_to_disk');
+  }, { ok: false, paths }, logger, 'state_persist_to_disk', policy);
 }
 
 export function applyStateAction(workspaceRoot, { action, itemId, sessionId = 'default', archive, policy, logger } = {}) {
-  const synced = syncStateFromDisk(null, workspaceRoot, { archive, sessionId, policy, logger });
+  const synced = syncStateFromDisk(null, workspaceRoot, { archive, sessionId, policy, logger, deferPersist: true });
   const state = synced.state;
   let result;
   if (action === 'pin') {
@@ -486,7 +567,8 @@ export function applyStateAction(workspaceRoot, { action, itemId, sessionId = 'd
     return { ok: false, reason: `unsupported-action:${action}` };
   }
   if (result.ok) {
-    persistStateToDisk(state, workspaceRoot, { policy, logger });
+    const persisted = persistStateToDisk(state, workspaceRoot, { policy, logger });
+    if (!persisted.ok) return { ok: false, reason: 'persist-failed' };
   }
   return { ...result, state };
 }

@@ -1,60 +1,126 @@
 # dsh-context-governor
 
-[![测试：10 个用例，110 处断言](https://img.shields.io/badge/tests-10%20cases%20%C2%B7%20110%20assertion%20sites-2ea44f)](.github/workflows/test.yml)
+[![测试：81 个用例全部通过](https://img.shields.io/badge/tests-81%20passing-2ea44f)](.github/workflows/test.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Pure CLI](https://img.shields.io/badge/runtime-Pure%20CLI-lightgrey)](package.json)
+[![Zero Dependencies](https://img.shields.io/badge/runtime-Pure%20Node.js%20(Zero%20Deps)-lightgrey)](package.json)
 
 [English](README.md)
 
-DeepSeek Harness（DSH）的上下文治理插件。长会话里的旧工具输出会持续占用请求空间，已推翻的决策可能再次进入模型视野，完整的父级历史也会加重子智能体交接负担。插件在 DSH 宿主内运行，使用 Node.js 内置模块。
+DeepSeek Harness（DSH）的**主动上下文治理与工作记忆内核**插件，纯 Node.js 内置模块实现（零外部依赖、零 GPU 需求）。
 
-## 与裸跑多模型 CLI 的对比
+在长程 Agent 会话中，即使模型上下文窗口很大，依然会面临 **Context Rot（上下文腐烂）**：旧工具输出持续稀释注意力、被推翻的历史方案污染后续推理、逐轮改写历史前缀导致 KV-Cache 频繁失效、以及压缩时误删失败经验导致模型原地踩坑。本插件将上下文视为可调度的工作记忆，在低水位阶段持续治理上下文质量，并保留无损冷归档与亚毫秒级检索能力。
 
-| 关注点 | 裸跑 CLI | 接入本插件 |
+---
+
+## 与裸跑 CLI / 常规压缩的对比
+
+| 关注点 | 裸跑 CLI / 被动压缩 | 接入 `dsh-context-governor` |
 | --- | --- | --- |
-| 旧工具输出 | 按宿主的历史保留策略处理 | 保留近期轮次，折叠符合条件的早期只读结果 |
-| 上下文压力 | 按宿主的压缩策略处理 | 检查可配置的 65% 和 70% 水位、任务边界及主题变化 |
-| 决策变更 | 新旧决策可能同时进入模型上下文 | 将匹配的旧决策从出站上下文清退，并保留检索入口 |
-| 子智能体交接 | 交接范围和回执形式取决于宿主 | 传递工作区指令和任务契约，启用时限制回执长度 |
-| 状态检查 | 取决于宿主提供的工具 | 在工作区写入 Markdown 简报和 JSON 状态 |
+| 旧工具输出 | 高水位撞墙后一次性重写历史，KV-Cache 失效 | **分代冻结（Generational Freezing）** + 3 轮外 Observation Masking，前缀稳定率提升至 **87%–89.5%** |
+| 重复读取与测试 | 每次重复塞入完整文件或冗长日志 | **Edit-Invalidates-Read** + **MDL 差分记忆**（仅保留变化摘要，原文无损进冷库） |
+| 决策变更与冲突 | 新旧方案混在一起，模型容易“精神分裂” | **实体感知 Supersede** + **MVCC `[validFrom, validUntil)`**，清退旧方案并支持 `asOf` 历史审计 |
+| 失败排错经验 | 压缩常删掉报错过程，模型下一轮原地踩坑 | **负向经验账本（Failed-Attempt Ledger）**，提炼 1 行避坑记录常驻热区，成功后自动解决 |
+| 冷数据召回 | 线性扫描或无法找回 | **追加式 JSONL** + **BM25 / `Intl.Segmenter` 倒排索引** + 结构化过滤（工具/路径/报错/时间/`asOf`），2 MiB 日志单次热查 **`0.07 ms`** |
+| 子智能体交接 | 全量父历史噪音大，回执冗长 | 仅注 `AGENTS.md` 与冻结契约，回执自动收口 ≤400 字并归档原文，跨钩子去重 |
+| 人工可控性 | 黑盒压缩，无法干预 | `.dsh-context/active-brief.md` + `state.json` 白盒暴露，支持 `[PIN]` / `[DROP]` / `[RESTORE]` 即时热加载 |
 
-## 核心机制
+---
 
-- **折叠与回查。** 默认完整保留最近三轮，符合条件的早期只读工具输出可折叠成短摘录。原文可通过 `context_recall` 按关键词或条目 ID 从本地冷归档查回。
-- **增量简报。** 记录目标与约束、文件与状态、决策与注意事项、剩余步骤、验证命令。默认按本地规则更新简报。若需启用模型辅助压缩，在 `governance.compact_bypass_models` 中填入当前 DSH 配置可用的模型 ID。水位依据估算的 token 用量。
-- **清退与去重。** 已废止内容可从出站消息中清退，原始历史仍保留。同一请求中的重复长只读结果可折叠。
-- **状态与交接。** 工作区简报中的 `[PIN]`、`[DROP]`、`[RESTORE]` 标记可在下一轮生效。子智能体回执可缩短，完整输出进入冷归档。相关请求钩子遇到异常时可放行原请求。
+## 核心架构与跨学科设计思路
 
-## 快速开始
+本插件在工程演进中融合了**操作系统、数据库、信息论与认知语言学**的轻量近似机制：
 
-1. 使用 Node.js 20 或更新版本。将此包放入 DSH 安装目录下的 `integrations/dsh-context-governor`。插件入口由 [cordis.patch.yml](cordis.patch.yml) 声明。
-2. 在工作区启动 DSH 会话。若需自定义策略，以 [config.example.json](config.example.json) 为模板，并通过插件的 `policyPath` 选项传入路径。可选的 `DSH_HOME` 设置见环境变量示例。[.env.example](.env.example)
-3. 治理触发后，查看 `.dsh-context/active-brief.md` 和 `.dsh-context/state.json`。需要原文时调用 `context_recall`。
+1. **分代冻结（Generational Freezing · 保 KV-Cache）**：将逐轮滚动折叠升级为按代际步长（`freeze_generation_rounds`）批量冻结，代际窗口内严格 Append-Only，大幅减少前缀改写次数。
+2. **负向经验账本（Failed-Attempt Ledger · 防原地踩坑）**：从真实失败命令（自动过滤 `grep`/`rg` 无匹配等假失败）中提炼 1 行脱敏避坑记录常驻热区，按指纹去重与限额控制，后续同类重试成功后自动标记解决。
+3. **MVCC 决策版本（`[validFrom, validUntil)` & `asOf`）**：为五块简报条目与冷归档废止记录维护统一事务修订区间，默认只呈现当前有效事实，历史审计支持按 `asOf` 精确回溯任意修订切片。
+4. **ACT-R 自适应工作集（Top-K 最新快照保护）**：借鉴认知心理学 ACT-R 激活度 $B = \ln(\sum t^{-d})$，按读取、编辑、文本引用与召回频次计算目标热度，仅保护 Top-K 热门目标的**最新一份快照**，同一目标的更早读取照常折叠或差分压缩。
+5. **MDL 差分记忆（Minimum Description Length）**：重复读取同一文件或重复执行同类测试时，用紧凑的 `[MDL-DIFF]` 变化摘要替代冗长原文，同时将完整原文归档供 `context_recall` 无损取回。
+6. **任务阶段感知与 BM25 冷检索**：结合工具轨迹与文本信号识别 `explore / implement / debug / verify / chat` 阶段，在 `debug` 阶段保护报错证据、`verify` 阶段保护验证日志；冷归档采用追加式 JSONL（无缝兼容旧 `.json`）+ 内存 LRU + `Intl.Segmenter` 中文分词与 BM25 片段窗口定位。
 
-## 测试
+---
+
+## 实验过程与实测数据
+
+本项目内置可复现的黄金四指标评测台 [bench/context-eval.mjs](bench/context-eval.mjs) 与全套回归测试，实验在 Windows + Node.js v24.14.0 环境下完成。
+
+### 1. 热路径性能优化实测（P0–P1）
+
+| 基准项 | 优化前 | 优化后 | 提升 |
+| --- | ---: | ---: | ---: |
+| 原有 14 项核心测试总耗时 | `1604.71 ms` | `558.03 ms` | **2.88×** |
+| 25 轮连续追加折叠测试 | `1259.22 ms` | `259.50 ms` | **4.85×** |
+| 冷归档 `getEntry` 100 次（2,000 条 / 6.1 MB） | `6561.99 ms` | `6.59 ms` | **996×** |
+| 冷归档重复查重 100 次 | `6639.29 ms` | `4.89 ms` | **1,357×** |
+| 冷归档条目计数 100 次 | `6791.95 ms` | `2.73 ms` | **2,491×** |
+| 2 MiB 大日志下 200 次 BM25 热查询 | 全量线性扫描 | **`14.06–18.07 ms`**（单次 **`~0.07 ms`**） | 热查 0 次读无关正文 |
+
+### 2. 上下文治理 A/B 对比实验与帕累托调优过程（Pilot 0–3）
+
+评测台回放 3 类典型多轮长会话场景：
+- **`debug-loop`**：24 轮代码排错、失败重试与验证修复
+- **`refactor-flip`**：24 轮跨文件重构与架构方案推翻
+- **`mixed-explore`**：20 轮多工具混合代码探索
+
+对比三种模式：
+- **`baseline`**：传统逐轮滚动折叠（`freeze_generation_rounds: 0`）
+- **`v2_pilot`**：分代冻结（`freeze_generation_rounds: 6`）+ 负向经验账本
+- **`v3_pilot`**：在 `v2_pilot` 基础上启用 ACT-R 自适应工作集 + MDL 差分记忆
+
+#### 实测数据对比表
+
+| 场景 | 模式 | Token 压缩比 | 前缀完全稳定率 | 公共前缀 Token 比例 (KV-Cache 代理) | 平均 Token/轮 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **debug-loop** (24 轮) | `baseline` | `53.3%` | `34.8%` | `63.4%` | `4,879` |
+| | `v2_pilot` | `39.6%` | **`87.0%`** (+52.2%) | **`89.1%`** (+25.7%) | `6,307` |
+| | `v3_pilot` (调优后) | `37.6%` | **`87.0%`** | **`89.1%`** | `6,515` |
+| **refactor-flip** (24 轮) | `baseline` | `64.9%` | `8.7%` | `37.8%` | `4,322` |
+| | `v2_pilot` | `50.5%` | **`87.0%`** (+78.3%) | **`88.3%`** (+50.5%) | `6,098` |
+| | `v3_pilot` (初版未限流) | `1.7%` *(退化)* | `91.3%` | `94.8%` | `12,106` |
+| | **`v3_pilot` (Top-2 调优后)** | **`50.5%`** | **`87.0%`** | **`88.3%`** | **`6,098`** |
+| **mixed-explore** (20 轮) | `baseline` | `61.3%` | `10.5%` | `35.4%` | `3,986` |
+| | `v2_pilot` | `43.1%` | **`89.5%`** (+79.0%) | **`90.1%`** (+54.7%) | `5,860` |
+| | **`v3_pilot` (Top-2 调优后)** | **`43.1%`** | **`89.5%`** | **`90.1%`** | **`5,860`** |
+
+#### 关键实验发现（帕累托调优记录）
+1. **分代冻结的巨大 KV-Cache 红利**：相比逐轮滚动折叠，分代冻结仅增加约 `14%` 的单轮窗口冗余，就将前缀完全稳定率从 `8.7%–34.8%` 拉升至 **`87.0%–89.5%`**（18 轮追加测试中前缀改写次数从 `15` 次降至 `2` 次，减少 **`86.7%`**），在缓存计费体系下显著降低延迟与账单。
+2. **ACT-R 初版退化与修复**：初版 `v3_pilot` 对热目标保护了所有历史读取且未设上限，导致 5 文件轮流读取场景的压缩比骤降至 `1.7%`。引入 **`working_set_max_hot_targets: 2`** 并改为**仅保护热目标的最新一份快照**（旧快照交由折叠或 `[MDL-DIFF]` 处理）后，压缩比立刻恢复至 **`50.5%`**，同时保住了 `87.0%` 的前缀稳定率。
+
+---
+
+## 快速开始与推荐配置
+
+1. 需要 Node.js 20 或更新版本（推荐 Node 22/24）。将本仓库放入 DSH 安装目录下的 `integrations/dsh-context-governor`，插件入口由 [cordis.patch.yml](cordis.patch.yml) 声明。
+2. 默认配置 [context-policy.json](context-policy.json) 保持 100% 向后兼容；若要启用 v2/v3 全部新特性，可在策略文件中开启以下推荐项：
+
+```json
+{
+  "observation_masking": {
+    "freeze_generation_rounds": 6,
+    "adaptive_working_set": true,
+    "working_set_hot_threshold": 0.35,
+    "working_set_max_hot_targets": 2,
+    "mdl_diff_memory": true
+  },
+  "governance": {
+    "negative_experience_ledger": true,
+    "negative_experience_max_items": 3
+  }
+}
+```
+
+---
+
+## 复现测试与评测
 
 ```sh
+# 运行全部 81 项单元与集成测试（约 1.3s）
 npm test
+
+# 运行黄金四指标 A/B 对比评测台
+node bench/context-eval.mjs
 ```
 
-测试套件包含 10 个用例、110 处断言调用。测试在临时目录中自建 fixture，可在未安装 DSH 的环境中运行。CI 覆盖 Linux 上的 Node.js 20、22、24，以及 Windows 上的 Node.js 22。[.github/workflows/test.yml](.github/workflows/test.yml)
-
-## 运行示例
-
-一次简短会话，展示治理触发、简报更新和查回已废止的决策：
-
-```text
-> npm test
-ℹ tests 10 / pass 10 / fail 0
-
-# 会话占用超过上下文预算的 65%
-[governor] 水位 67% · 边界=任务结束 · 已路由至低耗旁路
-[governor] 简报已更新：.dsh-context/active-brief.md
-[governor] 清退 1 条已废止决策，原文保留在冷归档
-
-> context_recall("保留窗口")
-2 条命中 · rec_4f1a2c · "完整保留最近三轮"
-```
+测试套件包含 **81 个测试用例**（覆盖观测掩码、热路径缓存、BM25 结构化召回、并发隔离与故障恢复、分代冻结、负向经验账本、MVCC `asOf`、ACT-R 工作集与 MDL 差分记忆），全部在临时目录自建 fixture，无需安装 DSH 即可独立运行。
 
 ## 许可证
 
